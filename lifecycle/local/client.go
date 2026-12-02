@@ -153,11 +153,31 @@ func (client *Client) Logs(ctx context.Context, service string, generation, afte
 }
 
 func (client *Client) Pause(ctx context.Context, service string) (lifecycle.OperatorResult, error) {
-	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/services/"+service+"/pause", nil, nil)
+	return client.PauseWithOptions(ctx, service, lifecycle.PauseOptions{})
+}
+
+func (client *Client) PauseWithOptions(ctx context.Context, service string, options lifecycle.PauseOptions) (lifecycle.OperatorResult, error) {
+	args := url.Values{}
+	if options.KeepPort {
+		args.Set("keep_port", "true")
+	}
+	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/services/"+service+"/pause", args, nil)
 }
 
 func (client *Client) Resume(ctx context.Context, service string) (lifecycle.OperatorResult, error) {
 	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/services/"+service+"/resume", nil, nil)
+}
+
+func (client *Client) ReleaseReservation(ctx context.Context, service string) (lifecycle.OperatorResult, error) {
+	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/services/"+service+"/release-reservation", nil, nil)
+}
+
+func (client *Client) ReleaseReservationByID(ctx context.Context, id uint64) (lifecycle.OperatorResult, error) {
+	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/reservations/"+strconv.FormatUint(id, 10)+"/release", nil, nil)
+}
+
+func (client *Client) Reservations(ctx context.Context) ([]state.Reservation, error) {
+	return perform[[]state.Reservation](ctx, client, http.MethodGet, "/reservations", nil, nil)
 }
 
 func (client *Client) Plan(ctx context.Context, manifest graph.Manifest) (graph.Plan, error) {

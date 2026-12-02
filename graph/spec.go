@@ -34,15 +34,19 @@ type Manifest struct {
 }
 
 type Service struct {
-	Command   []string          `json:"command"`
-	Directory string            `json:"directory,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	After     []string          `json:"after,omitempty"`
-	Listen    string            `json:"listen"`
-	Disabled  bool              `json:"disabled,omitempty"`
-	Probe     Probe             `json:"probe"`
-	Restart   Restart           `json:"restart"`
-	StopMS    int               `json:"stop_ms"`
+	Command        []string          `json:"command"`
+	Directory      string            `json:"directory,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	After          []string          `json:"after,omitempty"`
+	Listen         string            `json:"listen"`
+	Disabled       bool              `json:"disabled,omitempty"`
+	ReserveOnPause bool              `json:"reserve_on_pause,omitempty"`
+	// Compatibility spellings folded into ReserveOnPause by Normalize.
+	KeepPortOnPause    bool    `json:"keep_port_on_pause,omitempty"`
+	ReservePortOnPause bool    `json:"reserve_port_on_pause,omitempty"`
+	Probe              Probe   `json:"probe"`
+	Restart            Restart `json:"restart"`
+	StopMS             int     `json:"stop_ms"`
 }
 
 type Probe struct {
@@ -100,6 +104,11 @@ func Normalize(input Manifest) (Manifest, error) {
 }
 
 func normalizeService(service Service) (Service, error) {
+	// Accept alternative spellings for the pause port-retention policy and
+	// canonicalize the normalized declaration.
+	service.ReserveOnPause = service.ReserveOnPause || service.KeepPortOnPause || service.ReservePortOnPause
+	service.KeepPortOnPause = false
+	service.ReservePortOnPause = false
 	if len(service.Command) == 0 || len(service.Command) > 64 {
 		return Service{}, errors.New("command must contain 1–64 arguments")
 	}
@@ -138,6 +147,9 @@ func normalizeService(service Service) (Service, error) {
 		return Service{}, errors.New("listen must be a numeric loopback IP and port")
 	}
 	service.Listen = netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+	if service.ReserveOnPause && address.Port() == 0 {
+		return Service{}, errors.New("reserve_on_pause requires a fixed numeric listen port")
+	}
 	if err := normalizeProbe(&service.Probe); err != nil {
 		return Service{}, err
 	}

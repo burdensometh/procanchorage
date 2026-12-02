@@ -103,7 +103,8 @@ func Start(ctx context.Context, journal Journal, initial *graph.Manifest, option
 		active: make(map[string]*child), intents: make(map[string]stopIntent), recovering: make(map[string]socketset.Owner),
 		current: journal.Snapshot(),
 	}
-	if err := engine.bootstrap(initial); err != nil {
+	if err := engine.bootstrap(ctx, initial); err != nil {
+		_ = engine.listeners.Close()
 		return nil, err
 	}
 
@@ -117,7 +118,7 @@ func Start(ctx context.Context, journal Journal, initial *graph.Manifest, option
 	return supervisor, nil
 }
 
-func (engine *engine) bootstrap(initial *graph.Manifest) error {
+func (engine *engine) bootstrap(ctx context.Context, initial *graph.Manifest) error {
 	next := engine.current.Clone()
 	owner, err := engine.inspector.Read(os.Getpid())
 	if err != nil {
@@ -139,6 +140,9 @@ func (engine *engine) bootstrap(initial *graph.Manifest) error {
 	if initial != nil {
 		normalized, err := graph.Normalize(*initial)
 		if err != nil {
+			return err
+		}
+		if err := checkReservationManifest(next, normalized); err != nil {
 			return err
 		}
 		topology, err := graph.Build(normalized)
@@ -171,6 +175,9 @@ func (engine *engine) bootstrap(initial *graph.Manifest) error {
 	}
 	if mutated {
 		next.PruneLeases()
+	}
+	if err := engine.rebuildReservations(ctx, &next); err != nil {
+		return err
 	}
 	return engine.save(next)
 }
@@ -317,19 +324,70 @@ func (supervisor *Supervisor) Apply(ctx context.Context, manifest graph.Manifest
 }
 
 type OperatorResult struct {
-	Service     string   `json:"service"`
-	Paused      bool     `json:"paused"`
-	Changed     bool     `json:"changed"`
-	Affected    []string `json:"affected,omitempty"`
-	LastReceipt uint64   `json:"last_receipt"`
+	Service     string             `json:"service"`
+	Paused      bool               `json:"paused"`
+	Changed     bool               `json:"changed"`
+	Affected    []string           `json:"affected,omitempty"`
+	LastReceipt uint64             `json:"last_receipt"`
+	Reservation *state.Reservation `json:"reservation,omitempty"`
+}
+
+// PauseOptions controls an operator pause. KeepPort establishes a durable
+// reservation of the service's fixed loopback endpoint for the duration of
+// the pause; services without a fixed port or without the option behave as
+// before and release their listener when stopped.
+type PauseOptions struct {
+	KeepPort bool
 }
 
 func (supervisor *Supervisor) Pause(ctx context.Context, name string) (OperatorResult, error) {
-	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) { return engine.pause(name, true) })
+	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) {
+		return engine.pause(name, true, false)
+	})
+}
+
+func (supervisor *Supervisor) PauseWithOptions(ctx context.Context, name string, options PauseOptions) (OperatorResult, error) {
+	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) {
+		return engine.pause(name, true, options.KeepPort)
+	})
+}
+
+// PauseWithReservation pauses name and keeps its fixed loopback port reserved.
+func (supervisor *Supervisor) PauseWithReservation(ctx context.Context, name string) (OperatorResult, error) {
+	return supervisor.PauseWithOptions(ctx, name, PauseOptions{KeepPort: true})
 }
 
 func (supervisor *Supervisor) Resume(ctx context.Context, name string) (OperatorResult, error) {
-	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) { return engine.pause(name, false) })
+	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) {
+		return engine.pause(name, false, false)
+	})
+}
+
+// ReleaseReservation ends the port reservation for name while leaving the
+// service paused. The endpoint becomes available to other services once the
+// held socket is closed.
+func (supervisor *Supervisor) ReleaseReservation(ctx context.Context, name string) (OperatorResult, error) {
+	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) {
+		return engine.releaseReservation(name)
+	})
+}
+
+// ReleaseReservationByID releases the reservation with the given durable ID.
+func (supervisor *Supervisor) ReleaseReservationByID(ctx context.Context, id uint64) (OperatorResult, error) {
+	return invoke(ctx, supervisor, func(engine *engine) (OperatorResult, error) {
+		reservation, found := engine.current.Reservation(id)
+		if !found {
+			return OperatorResult{}, newProblem("not-found", fmt.Sprintf("reservation %d is absent", id))
+		}
+		return engine.releaseReservation(reservation.Service)
+	})
+}
+
+// Reservations returns the current durable port reservations.
+func (supervisor *Supervisor) Reservations(ctx context.Context) ([]state.Reservation, error) {
+	return invoke(ctx, supervisor, func(engine *engine) ([]state.Reservation, error) {
+		return engine.reservations(), nil
+	})
 }
 
 func (engine *engine) plan(input graph.Manifest) (graph.Manifest, *graph.Topology, graph.Plan, error) {
@@ -344,6 +402,9 @@ func (engine *engine) plan(input graph.Manifest) (graph.Manifest, *graph.Topolog
 	plan, err := graph.Compare(engine.topology, topology)
 	if err != nil {
 		return graph.Manifest{}, nil, graph.Plan{}, newProblem("revision-conflict", err.Error())
+	}
+	if err := checkReservationManifest(engine.current, normalized); err != nil {
+		return graph.Manifest{}, nil, graph.Plan{}, err
 	}
 	return normalized, topology, plan, nil
 }
@@ -384,22 +445,51 @@ func (engine *engine) apply(input graph.Manifest) (graph.Plan, error) {
 	return plan, nil
 }
 
-func (engine *engine) pause(name string, paused bool) (OperatorResult, error) {
+func (engine *engine) pause(name string, paused bool, keepPort bool) (OperatorResult, error) {
 	result := OperatorResult{Service: name, Paused: paused, LastReceipt: engine.current.LastSequence}
 	if !engine.topology.Has(name) {
 		return result, newProblem("not-found", "service is absent from the active manifest")
+	}
+	spec, _ := engine.topology.Service(name)
+	keep, err := reservationKeepRequested(spec, keepPort)
+	if err != nil {
+		return result, err
 	}
 	next := engine.current.Clone()
 	current := next.Paused[name]
 	instance, known := next.Instances[name]
 	reset := !paused && known && (instance.Phase == state.Halted || instance.Phase == state.Backoff)
 	if current == paused && !reset {
+		// Repeated pause is idempotent, but an explicit retention request can
+		// upgrade an existing pause that was taken without a reservation.
+		if paused && keep {
+			if existing, ok := next.ReservationByService(name); !ok {
+				reservation, addErr := engine.addReservationIntent(&next, name, "operator-paused")
+				if addErr != nil {
+					return result, addErr
+				}
+				if saveErr := engine.save(next); saveErr != nil {
+					return result, saveErr
+				}
+				result.Changed, result.LastReceipt = true, next.LastSequence
+				result.Reservation = reservation
+			} else {
+				result.Reservation = &existing
+			}
+		}
 		return result, nil
 	}
 	event := "operator-resumed"
+	var reservation *state.Reservation
 	if paused {
 		next.Paused[name] = true
 		event = "operator-paused"
+		if keep {
+			reservation, err = engine.addReservationIntent(&next, name, "operator-paused")
+			if err != nil {
+				return result, err
+			}
+		}
 	} else {
 		delete(next.Paused, name)
 		if reset {
@@ -411,6 +501,7 @@ func (engine *engine) pause(name string, paused bool) (OperatorResult, error) {
 		return result, err
 	}
 	result.Changed, result.LastReceipt = true, next.LastSequence
+	result.Reservation = reservation
 	if paused {
 		closure := engine.topology.DependentsClosure([]string{name})
 		for _, affected := range engine.topology.ReverseOrder() {

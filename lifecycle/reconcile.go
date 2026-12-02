@@ -33,6 +33,9 @@ func (engine *engine) step(ctx context.Context) error {
 	if err := engine.harvest(); err != nil {
 		return err
 	}
+	if err := engine.reconcileReservations(ctx); err != nil {
+		return err
+	}
 	if err := engine.probeDue(ctx); err != nil {
 		return err
 	}
@@ -92,12 +95,36 @@ func (engine *engine) startChild(ctx context.Context, name string, at time.Time)
 		StartedAt: at.UTC(), Phase: state.Starting, Failures: previous.Failures,
 	}
 	owner := socketset.Owner{Service: name, Generation: record.Generation, Lease: next.LastLease + 1}
-	binding, err := engine.listeners.Acquire(ctx, spec.Listen, owner)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
+	reservation, hasReservation := next.ReservationByService(name)
+	var binding socketset.Binding
+	if hasReservation {
+		// Resume from a pause that retained the port: move the supervisor-held
+		// reservation socket under the new lease instead of binding again.
+		adopted, adoptErr := engine.listeners.AdoptReservation(
+			socketset.ReservationOwner{Service: name, Reservation: reservation.ID}, owner)
+		if adoptErr == nil {
+			binding = adopted
+		} else {
+			// The reservation is conflicted or has no held socket; allocate a
+			// fresh listener (which also retries a previously occupied port).
+			var err error
+			binding, err = engine.listeners.Acquire(ctx, spec.Listen, owner)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return engine.startFailed(next, record, spec, "listener", err)
+			}
 		}
-		return engine.startFailed(next, record, spec, "listener", err)
+	} else {
+		var err error
+		binding, err = engine.listeners.Acquire(ctx, spec.Listen, owner)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return engine.startFailed(next, record, spec, "listener", err)
+		}
 	}
 	descriptor, err := engine.listeners.Duplicate(owner)
 	if err != nil {
@@ -124,6 +151,16 @@ func (engine *engine) startChild(ctx context.Context, name string, at time.Time)
 		ID: owner.Lease, Service: name, Generation: record.Generation,
 		Address: binding.Address, GrantedAt: at.UTC(),
 	})
+	if hasReservation {
+		// The new child lease now owns the endpoint; the pause reservation is
+		// consumed in the same atomic commit as the child birth.
+		next.RemoveReservation(reservation.ID)
+		next.Append(state.Receipt{
+			Kind: "reservation-released", At: engine.now(), Service: name,
+			Reservation: reservation.ID, Revision: engine.topology.Revision(),
+			Cause: "reservation adopted by the resumed service generation",
+		})
+	}
 	next.Record("child-started", engine.now(), record)
 	next.PruneLeases()
 	if err := engine.save(next); err != nil {

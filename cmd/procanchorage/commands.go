@@ -146,6 +146,11 @@ func (app application) changeService(ctx context.Context, name string, args []st
 	flags := app.flags(name, "Change one service's operator intent. The supervisor converges after acceptance.")
 	opts := bindConnection(flags)
 	service := flags.String("service", "", "managed service name")
+	keepPort := flags.Bool("keep-port", false, "pause while retaining the service's fixed loopback port as a reservation")
+	reservePort := flags.Bool("reserve-port", false, "alias for --keep-port")
+	reserve := flags.Bool("reserve", false, "alias for --keep-port")
+	keepListener := flags.Bool("keep-listener", false, "alias for --keep-port")
+	keepListen := flags.Bool("keep-listen", false, "alias for --keep-port")
 	if err := parseFlags(flags, args); err != nil {
 		return ignoreHelp(err)
 	}
@@ -154,9 +159,43 @@ func (app application) changeService(ctx context.Context, name string, args []st
 	}
 	data, err := withClient(ctx, opts, func(ctx context.Context, client *local.Client) (lifecycle.OperatorResult, error) {
 		if name == "pause" {
-			return client.Pause(ctx, *service)
+			return client.PauseWithOptions(ctx, *service, lifecycle.PauseOptions{
+				KeepPort: *keepPort || *reservePort || *reserve || *keepListener || *keepListen,
+			})
 		}
 		return client.Resume(ctx, *service)
+	})
+	return output(app, data, err)
+}
+
+func (app application) releaseReservationCommand(ctx context.Context, name string, args []string) error {
+	flags := app.flags(name, "Release a paused service's retained loopback port reservation; the service stays paused.")
+	opts := bindConnection(flags)
+	service := flags.String("service", "", "managed service whose reservation to release")
+	id := flags.Uint64("reservation", 0, "reservation id to release instead of the service's current reservation")
+	if err := parseFlags(flags, args); err != nil {
+		return ignoreHelp(err)
+	}
+	data, err := withClient(ctx, opts, func(ctx context.Context, client *local.Client) (lifecycle.OperatorResult, error) {
+		if *id != 0 {
+			return client.ReleaseReservationByID(ctx, *id)
+		}
+		if !graph.ValidName(*service) {
+			return lifecycle.OperatorResult{}, fmt.Errorf("%w: valid --service or --reservation is required", errUsage)
+		}
+		return client.ReleaseReservation(ctx, *service)
+	})
+	return output(app, data, err)
+}
+
+func (app application) listReservations(ctx context.Context, args []string) error {
+	flags := app.flags("reservations", "Print the durable loopback port reservations held for paused services.")
+	opts := bindConnection(flags)
+	if err := parseFlags(flags, args); err != nil {
+		return ignoreHelp(err)
+	}
+	data, err := withClient(ctx, opts, func(ctx context.Context, client *local.Client) ([]state.Reservation, error) {
+		return client.Reservations(ctx)
 	})
 	return output(app, data, err)
 }
@@ -182,14 +221,14 @@ func (app application) await(ctx context.Context, args []string) error {
 	opts := bindConnection(flags)
 	var services serviceSet
 	flags.Var(&services, "service", "service name, repeat or comma-separate for more")
-	phase := flags.String("phase", "ready", "ready, stopped, paused, disabled, blocked, halted or backoff")
+	phase := flags.String("phase", "ready", "ready, stopped, paused, reserved, reservation-conflict, disabled, blocked, halted or backoff")
 	minimum := flags.Uint64("revision", 0, "minimum accepted manifest revision")
 	every := flags.Duration("interval", 40*time.Millisecond, "poll interval")
 	if err := parseFlags(flags, args); err != nil {
 		return ignoreHelp(err)
 	}
 	switch *phase {
-	case "ready", "stopped", "paused", "disabled", "blocked", "halted", "backoff":
+	case "ready", "stopped", "paused", "reserved", "reservation-conflict", "disabled", "blocked", "halted", "backoff":
 	default:
 		return fmt.Errorf("%w: invalid wait phase %q", errUsage, *phase)
 	}

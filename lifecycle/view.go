@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"slices"
 	"time"
 
 	"procanchorage/graph"
@@ -9,26 +10,28 @@ import (
 )
 
 type View struct {
-	At          time.Time       `json:"at"`
-	Version     int             `json:"version"`
-	Revision    uint64          `json:"revision"`
-	Supervisor  *state.Identity `json:"supervisor,omitempty"`
-	Order       []string        `json:"order"`
-	Services    []ServiceView   `json:"services"`
-	Stats       Stats           `json:"stats"`
-	LastReceipt uint64          `json:"last_receipt"`
-	Stopping    bool            `json:"stopping"`
+	At           time.Time           `json:"at"`
+	Version      int                 `json:"version"`
+	Revision     uint64              `json:"revision"`
+	Supervisor   *state.Identity     `json:"supervisor,omitempty"`
+	Order        []string            `json:"order"`
+	Services     []ServiceView       `json:"services"`
+	Reservations []state.Reservation `json:"reservations,omitempty"`
+	Stats        Stats               `json:"stats"`
+	LastReceipt  uint64              `json:"last_receipt"`
+	Stopping     bool                `json:"stopping"`
 }
 
 type ServiceView struct {
-	Name       string          `json:"name"`
-	Desired    bool            `json:"desired"`
-	Phase      string          `json:"phase"`
-	BlockedBy  []string        `json:"blocked_by,omitempty"`
-	Cause      string          `json:"cause,omitempty"`
-	Endpoint   string          `json:"endpoint,omitempty"`
-	Dependency []string        `json:"after,omitempty"`
-	Instance   *state.Instance `json:"instance,omitempty"`
+	Name        string             `json:"name"`
+	Desired     bool               `json:"desired"`
+	Phase       string             `json:"phase"`
+	BlockedBy   []string           `json:"blocked_by,omitempty"`
+	Cause       string             `json:"cause,omitempty"`
+	Endpoint    string             `json:"endpoint,omitempty"`
+	Dependency  []string           `json:"after,omitempty"`
+	Instance    *state.Instance    `json:"instance,omitempty"`
+	Reservation *state.Reservation `json:"reservation,omitempty"`
 }
 
 type Stats struct {
@@ -44,7 +47,8 @@ func (engine *engine) view() View {
 	snap := engine.current
 	view := View{
 		At: engine.now().UTC(), Version: state.Version, Supervisor: snap.Supervisor,
-		Services: make([]ServiceView, 0), Stats: engine.stats, LastReceipt: snap.LastSequence,
+		Services: make([]ServiceView, 0), Reservations: slices.Clone(snap.Reservations),
+		Stats: engine.stats, LastReceipt: snap.LastSequence,
 		Stopping: engine.stopping,
 	}
 	if engine.topology == nil {
@@ -84,6 +88,22 @@ func (engine *engine) serviceView(name string) ServiceView {
 		view.Phase, view.Cause = "paused", "paused by operator"
 	case len(view.BlockedBy) > 0 && (!hasInstance || instance.Phase == state.Exited):
 		view.Phase, view.Cause = "blocked", "waiting for ready dependencies"
+	}
+	if reservation, ok := engine.current.ReservationByService(name); ok &&
+		engine.active[name] == nil && !engine.isRecovering(name) {
+		reservationCopy := reservation
+		view.Reservation = &reservationCopy
+		switch reservation.Status {
+		case state.ReservationConflict:
+			view.Phase = "reservation-conflict"
+			view.Cause = "port reservation conflict: " + reservation.Conflict
+		case state.ReservationRequested:
+			view.Phase = "reserved"
+			view.Cause = "fixed port retained while paused; reservation is being established"
+		case state.ReservationHeld:
+			view.Phase = "reserved"
+			view.Cause = "fixed loopback port reserved while service is paused"
+		}
 	}
 	return view
 }

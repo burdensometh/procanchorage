@@ -1,6 +1,7 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,12 +69,17 @@ func routes(supervisor *lifecycle.Supervisor) http.Handler {
 	mux.HandleFunc("GET "+apiVersion+"/topology", h.topology)
 	mux.HandleFunc("GET "+apiVersion+"/events", h.events)
 	mux.HandleFunc("GET "+apiVersion+"/listeners", h.listeners)
+	mux.HandleFunc("GET "+apiVersion+"/reservations", h.reservations)
 	mux.HandleFunc("GET "+apiVersion+"/owner", h.owner)
 	mux.HandleFunc("GET "+apiVersion+"/services/{service}/process", h.process)
 	mux.HandleFunc("GET "+apiVersion+"/services/{service}/inspect", h.inspect)
 	mux.HandleFunc("GET "+apiVersion+"/services/{service}/logs", h.logs)
 	mux.HandleFunc("POST "+apiVersion+"/services/{service}/pause", h.pause)
 	mux.HandleFunc("POST "+apiVersion+"/services/{service}/resume", h.resume)
+	mux.HandleFunc("POST "+apiVersion+"/services/{service}/release-reservation", h.releaseReservation)
+	mux.HandleFunc("POST "+apiVersion+"/services/{service}/reservations/release", h.releaseReservation)
+	mux.HandleFunc("POST "+apiVersion+"/services/{service}/unreserve", h.releaseReservation)
+	mux.HandleFunc("POST "+apiVersion+"/reservations/{id}/release", h.releaseReservationByID)
 	mux.HandleFunc("POST "+apiVersion+"/plan", h.plan)
 	mux.HandleFunc("POST "+apiVersion+"/apply", h.apply)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -206,24 +212,113 @@ func (h handler) resume(writer http.ResponseWriter, request *http.Request) {
 	h.operator(writer, request, false)
 }
 
+// pauseOptionsFromRequest accepts the retention choice from either the
+// canonical query parameter (keep_port=true), common aliases, or a small JSON
+// body such as {"keep_port":true} / {"reserve":true}. The legacy empty-body
+// pause remains valid and defaults to no reservation.
+func pauseOptionsFromRequest(request *http.Request) (lifecycle.PauseOptions, error) {
+	options := lifecycle.PauseOptions{}
+	query := request.URL.Query()
+	for _, key := range []string{"keep_port", "keep-port", "keep_listener", "keep-listener", "keep_listen", "keep-listen",
+		"reserve_port", "reserve-port", "reserve_listener", "reserve-listener", "reserve", "keep"} {
+		raw := query.Get(key)
+		if raw == "" {
+			continue
+		}
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return options, invalid(fmt.Sprintf("query parameter %q must be true or false", key))
+		}
+		options.KeepPort = options.KeepPort || value
+	}
+	if request.Body != nil {
+		raw, readErr := io.ReadAll(io.LimitReader(request.Body, 4<<10+1))
+		if readErr != nil {
+			return options, invalid("cannot read operator options body")
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return options, nil
+		}
+		switch string(trimmed) {
+		case "true":
+			options.KeepPort = true
+			return options, nil
+		case "false":
+			return options, nil
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(trimmed, &fields); err != nil {
+			return options, invalid("operator options body must be a JSON object")
+		}
+		for _, key := range []string{"keep_port", "keepPort", "keep-port", "keep_listener", "keepListener",
+			"keep_listen", "keepListen", "reserve_port", "reservePort", "reserve_listener", "reserveListener",
+			"reserve", "keep_port_on_pause", "reserve_on_pause"} {
+			value, present := fields[key]
+			if !present {
+				continue
+			}
+			boolean, ok := value.(bool)
+			if !ok {
+				return options, invalid(fmt.Sprintf("operator option %q must be a boolean", key))
+			}
+			options.KeepPort = options.KeepPort || boolean
+		}
+	}
+	return options, nil
+}
+
 func (h handler) operator(writer http.ResponseWriter, request *http.Request, paused bool) {
 	name, err := servicePath(request)
 	if err != nil {
 		respond(writer, nil, err)
 		return
 	}
+	if paused {
+		options, optionsErr := pauseOptionsFromRequest(request)
+		if optionsErr != nil {
+			respond(writer, nil, optionsErr)
+			return
+		}
+		var result lifecycle.OperatorResult
+		result, err = h.supervisor.PauseWithOptions(request.Context(), name, options)
+		respond(writer, result, err)
+		return
+	}
+	// Resume historically rejected request bodies; keep that contract.
 	var body [1]byte
 	count, readErr := request.Body.Read(body[:])
 	if count != 0 || readErr != io.EOF {
 		respond(writer, nil, invalid("operator action does not accept a request body"))
 		return
 	}
-	var result lifecycle.OperatorResult
-	if paused {
-		result, err = h.supervisor.Pause(request.Context(), name)
-	} else {
-		result, err = h.supervisor.Resume(request.Context(), name)
+	result, err := h.supervisor.Resume(request.Context(), name)
+	respond(writer, result, err)
+}
+
+func (h handler) reservations(writer http.ResponseWriter, request *http.Request) {
+	result, err := h.supervisor.Reservations(request.Context())
+	respond(writer, result, err)
+}
+
+func (h handler) releaseReservation(writer http.ResponseWriter, request *http.Request) {
+	name, err := servicePath(request)
+	if err != nil {
+		respond(writer, nil, err)
+		return
 	}
+	result, err := h.supervisor.ReleaseReservation(request.Context(), name)
+	respond(writer, result, err)
+}
+
+func (h handler) releaseReservationByID(writer http.ResponseWriter, request *http.Request) {
+	raw := request.PathValue("id")
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || id == 0 {
+		respond(writer, nil, invalid("reservation id must be a positive integer"))
+		return
+	}
+	result, err := h.supervisor.ReleaseReservationByID(request.Context(), id)
 	respond(writer, result, err)
 }
 
@@ -322,7 +417,7 @@ func statusFor(kind string) int {
 	switch kind {
 	case "bad-request", "invalid-manifest", "invalid-topology":
 		return http.StatusBadRequest
-	case "revision-conflict":
+	case "revision-conflict", "reservation-conflict":
 		return http.StatusConflict
 	case "not-running", "not-found":
 		return http.StatusNotFound

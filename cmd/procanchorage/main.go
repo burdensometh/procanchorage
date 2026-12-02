@@ -32,6 +32,7 @@ Inspect a running supervisor:
   snapshot          read the supervisor's current v1 state
   events            page through recent persisted receipts
   listeners         page through listener leases
+  reservations      list loopback ports retained for paused services
   owner             query the current owner of a loopback endpoint
   process           observe a service PID in Linux procfs
   logs              read the child output buffer
@@ -42,8 +43,10 @@ Inspect a running supervisor:
 Change a running supervisor:
   plan              preview a revision without writing it
   apply             accept a new manifest revision
-  pause             stop one service and its consumers
+  pause             stop one service and its consumers (--keep-port retains a fixed port)
   resume            allow a service to start when dependencies become ready
+  release-reservation
+                    release a paused service's retained port reservation
 
 Read a stopped or running state directory:
   read-state        decode and verify the on-disk v1 document
@@ -90,6 +93,8 @@ func (app application) run(ctx context.Context, args []string) error {
 		return app.show(ctx, name, args)
 	case "events", "listeners":
 		return app.pages(ctx, name, args)
+	case "reservations":
+		return app.listReservations(ctx, args)
 	case "owner", "process":
 		return app.lookup(ctx, name, args)
 	case "inspect":
@@ -104,6 +109,8 @@ func (app application) run(ctx context.Context, args []string) error {
 		return app.modifyManifest(ctx, name, args)
 	case "pause", "resume":
 		return app.changeService(ctx, name, args)
+	case "release-reservation", "release-reserve", "unreserve", "release":
+		return app.releaseReservationCommand(ctx, name, args)
 	default:
 		return fmt.Errorf("%w: unknown command %q. See --help", errUsage, name)
 	}

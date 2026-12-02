@@ -34,6 +34,37 @@ func (phase Phase) Active() bool {
 	return phase == Starting || phase == Ready || phase == Stopping
 }
 
+// ReservationStatus distinguishes a durable port reservation from an actual
+// serviceable listener lease. A reservation keeps a fixed loopback endpoint
+// unavailable to other manifests while its service is operator-paused; it is
+// not a serving endpoint until the service's generation holds a live lease.
+type ReservationStatus string
+
+const (
+	// ReservationRequested records the operator's intent to retain the port.
+	// The previous child may still be draining; the held socket is not bound yet.
+	ReservationRequested ReservationStatus = "requested"
+	// ReservationHeld means the supervisor itself holds a bound TCP listener on
+	// the reserved endpoint. No child is serving through it.
+	ReservationHeld ReservationStatus = "reserved"
+	// ReservationConflict means rebuilding the reservation failed because the
+	// endpoint is occupied (for example by an external process during downtime).
+	// The service stays paused until the conflict is resolved and the
+	// reservation is rebuilt or explicitly released.
+	ReservationConflict ReservationStatus = "conflict"
+)
+
+type Reservation struct {
+	ID        uint64            `json:"id"`
+	Service   string            `json:"service"`
+	Address   string            `json:"address"`
+	Status    ReservationStatus `json:"status"`
+	Reason    string            `json:"reason,omitempty"`
+	Conflict  string            `json:"conflict,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
+}
+
 type Identity struct {
 	PID        int    `json:"pid"`
 	StartTicks uint64 `json:"start_ticks"`
@@ -80,41 +111,44 @@ type Lease struct {
 }
 
 type Receipt struct {
-	Seq        uint64     `json:"seq"`
-	At         time.Time  `json:"at"`
-	Kind       string     `json:"kind"`
-	Service    string     `json:"service,omitempty"`
-	Generation uint64     `json:"generation,omitempty"`
-	Revision   uint64     `json:"revision,omitempty"`
-	Identity   *Identity  `json:"identity,omitempty"`
-	Lease      uint64     `json:"lease,omitempty"`
-	Phase      Phase      `json:"phase,omitempty"`
-	Cause      string     `json:"cause,omitempty"`
-	Health     *Health    `json:"health,omitempty"`
-	ExitCode   *int       `json:"exit_code,omitempty"`
-	Signal     string     `json:"signal,omitempty"`
-	RetryAt    *time.Time `json:"retry_at,omitempty"`
+	Seq         uint64     `json:"seq"`
+	At          time.Time  `json:"at"`
+	Kind        string     `json:"kind"`
+	Service     string     `json:"service,omitempty"`
+	Generation  uint64     `json:"generation,omitempty"`
+	Revision    uint64     `json:"revision,omitempty"`
+	Identity    *Identity  `json:"identity,omitempty"`
+	Lease       uint64     `json:"lease,omitempty"`
+	Reservation uint64     `json:"reservation,omitempty"`
+	Phase       Phase      `json:"phase,omitempty"`
+	Cause       string     `json:"cause,omitempty"`
+	Health      *Health    `json:"health,omitempty"`
+	ExitCode    *int       `json:"exit_code,omitempty"`
+	Signal      string     `json:"signal,omitempty"`
+	RetryAt     *time.Time `json:"retry_at,omitempty"`
 }
 
 type Snapshot struct {
-	Version        int                 `json:"version"`
-	Manifest       *graph.Manifest     `json:"launch_manifest,omitempty"`
-	ManifestDigest string              `json:"manifest_sha256,omitempty"`
-	Supervisor     *Identity           `json:"supervisor,omitempty"`
-	Paused         map[string]bool     `json:"paused"`
-	Instances      map[string]Instance `json:"instances"`
-	Leases         []Lease             `json:"listeners"`
-	Receipts       []Receipt           `json:"receipts"`
-	LastSequence   uint64              `json:"last_sequence"`
-	LastGeneration uint64              `json:"last_generation"`
-	LastLease      uint64              `json:"last_lease"`
+	Version         int                 `json:"version"`
+	Manifest        *graph.Manifest     `json:"launch_manifest,omitempty"`
+	ManifestDigest  string              `json:"manifest_sha256,omitempty"`
+	Supervisor      *Identity           `json:"supervisor,omitempty"`
+	Paused          map[string]bool     `json:"paused"`
+	Instances       map[string]Instance `json:"instances"`
+	Leases          []Lease             `json:"listeners"`
+	Reservations    []Reservation       `json:"reservations"`
+	Receipts        []Receipt           `json:"receipts"`
+	LastSequence    uint64              `json:"last_sequence"`
+	LastGeneration  uint64              `json:"last_generation"`
+	LastLease       uint64              `json:"last_lease"`
+	LastReservation uint64              `json:"last_reservation"`
 }
 
 func Empty() Snapshot {
 	return Snapshot{
 		Version: Version,
 		Paused:  make(map[string]bool), Instances: make(map[string]Instance),
-		Leases: make([]Lease, 0), Receipts: make([]Receipt, 0),
+		Leases: make([]Lease, 0), Reservations: make([]Reservation, 0), Receipts: make([]Receipt, 0),
 	}
 }
 
@@ -123,6 +157,7 @@ func (snap Snapshot) Clone() Snapshot {
 	out.Paused = maps.Clone(snap.Paused)
 	out.Instances = maps.Clone(snap.Instances)
 	out.Leases = slices.Clone(snap.Leases)
+	out.Reservations = slices.Clone(snap.Reservations)
 	out.Receipts = slices.Clone(snap.Receipts)
 	// Identity, time, event data and normalized manifests are immutable values
 	// once placed in a snapshot. Mutations replace the corresponding pointer.
@@ -176,6 +211,43 @@ func cleanText(raw string) string {
 func (snap *Snapshot) AddLease(lease Lease) {
 	snap.Leases = append(snap.Leases, lease)
 	snap.LastLease = lease.ID
+}
+
+func (snap *Snapshot) AddReservation(reservation Reservation) {
+	snap.Reservations = append(snap.Reservations, reservation)
+	snap.LastReservation = reservation.ID
+}
+
+func (snap Snapshot) Reservation(id uint64) (Reservation, bool) {
+	for _, reservation := range snap.Reservations {
+		if reservation.ID == id {
+			return reservation, true
+		}
+	}
+	return Reservation{}, false
+}
+
+// ReservationByService returns the active reservation for a service. At most
+// one reservation exists per service; a reservation is removed when the
+// operator releases it or when resume adopts it into a child listener lease.
+func (snap Snapshot) ReservationByService(service string) (Reservation, bool) {
+	for _, reservation := range snap.Reservations {
+		if reservation.Service == service {
+			return reservation, true
+		}
+	}
+	return Reservation{}, false
+}
+
+func (snap *Snapshot) RemoveReservation(id uint64) bool {
+	for i, reservation := range snap.Reservations {
+		if reservation.ID != id {
+			continue
+		}
+		snap.Reservations = slices.Delete(snap.Reservations, i, i+1)
+		return true
+	}
+	return false
 }
 
 func (snap *Snapshot) RetireLease(id, generation uint64, at time.Time) error {
@@ -309,8 +381,14 @@ func (snap Snapshot) Validate() error {
 				return fmt.Errorf("invalid pause record for %s", name)
 			}
 		}
-	} else if snap.ManifestDigest != "" || len(snap.Paused) != 0 || len(snap.Instances) != 0 || len(snap.Leases) != 0 {
+		if err := snap.validateReservations(&manifest); err != nil {
+			return err
+		}
+	} else if snap.ManifestDigest != "" || len(snap.Paused) != 0 || len(snap.Instances) != 0 ||
+		len(snap.Leases) != 0 || len(snap.Reservations) != 0 || snap.LastReservation != 0 {
 		return errors.New("state data exists without a v1 launch manifest")
+	} else if err := snap.validateReservations(nil); err != nil {
+		return err
 	}
 	if err := snap.validateLeases(); err != nil {
 		return err
@@ -319,6 +397,65 @@ func (snap Snapshot) Validate() error {
 		return err
 	}
 	return snap.validateReceipts()
+}
+
+func (snap Snapshot) validateReservations(manifest *graph.Manifest) error {
+	seenService := make(map[string]uint64, len(snap.Reservations))
+	seenAddress := make(map[string]uint64, len(snap.Reservations))
+	byID := make(map[uint64]Reservation, len(snap.Reservations))
+	var last uint64
+	for _, reservation := range snap.Reservations {
+		address, err := netip.ParseAddrPort(reservation.Address)
+		if reservation.ID <= last || reservation.ID > snap.LastReservation ||
+			!graph.ValidName(reservation.Service) || reservation.CreatedAt.IsZero() ||
+			err != nil || address.Port() == 0 || address.Addr().Zone() != "" || !address.Addr().IsLoopback() {
+			return fmt.Errorf("invalid reservation record %d", reservation.ID)
+		}
+		switch reservation.Status {
+		case ReservationRequested, ReservationHeld, ReservationConflict:
+		default:
+			return fmt.Errorf("invalid reservation status %q for %d", reservation.Status, reservation.ID)
+		}
+		last = reservation.ID
+		if previous, exists := seenService[reservation.Service]; exists {
+			return fmt.Errorf("service %s has multiple reservations (%d and %d)", reservation.Service, previous, reservation.ID)
+		}
+		if previous, exists := seenAddress[reservation.Address]; exists {
+			return fmt.Errorf("endpoint %s has multiple reservations (%d and %d)", reservation.Address, previous, reservation.ID)
+		}
+		seenService[reservation.Service] = reservation.ID
+		seenAddress[reservation.Address] = reservation.ID
+		byID[reservation.ID] = reservation
+		if manifest != nil {
+			service, exists := manifest.Services[reservation.Service]
+			if !exists || service.Listen != reservation.Address {
+				return fmt.Errorf("reservation %d for %s on %s does not match the launch manifest",
+					reservation.ID, reservation.Service, reservation.Address)
+			}
+		}
+	}
+	for _, lease := range snap.Leases {
+		if lease.RetiredAt != nil {
+			continue
+		}
+		reservationID, reserved := seenAddress[lease.Address]
+		if !reserved {
+			continue
+		}
+		reservation := byID[reservationID]
+		// During the pause drain the requested reservation is committed while
+		// the previous generation's child still holds its live lease. That
+		// overlap is valid only for the same service's active predecessor.
+		if reservation.Status == ReservationRequested && lease.Service == reservation.Service {
+			instance := snap.Instances[lease.Service]
+			if instance.Phase.Active() && instance.Lease == lease.ID && instance.Generation == lease.Generation {
+				continue
+			}
+		}
+		return fmt.Errorf("reserved endpoint %s (reservation %d) also has live listener lease %d",
+			lease.Address, reservationID, lease.ID)
+	}
+	return nil
 }
 
 func (snap Snapshot) validateLeases() error {
@@ -393,7 +530,8 @@ func (snap Snapshot) validateReceipts() error {
 	for _, receipt := range snap.Receipts {
 		if receipt.Seq != expected || receipt.Kind == "" || receipt.At.IsZero() ||
 			(receipt.Service != "" && !graph.ValidName(receipt.Service)) ||
-			receipt.Generation > snap.LastGeneration || receipt.Lease > snap.LastLease {
+			receipt.Generation > snap.LastGeneration || receipt.Lease > snap.LastLease ||
+			receipt.Reservation > snap.LastReservation {
 			return fmt.Errorf("invalid receipt at sequence %d", expected)
 		}
 		expected++

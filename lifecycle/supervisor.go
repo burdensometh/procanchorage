@@ -152,7 +152,7 @@ func (engine *engine) bootstrap(initial *graph.Manifest) error {
 		if plan.To != plan.From {
 			next.SetManifest(normalized)
 			engine.topology = topology
-			engine.recordManifest(&next, plan)
+			engine.recordManifest(&next, plan, "")
 		}
 	}
 	if engine.topology == nil {
@@ -305,15 +305,23 @@ func (supervisor *Supervisor) Logs(ctx context.Context, name string, generation,
 	})
 }
 
-func (supervisor *Supervisor) Plan(ctx context.Context, manifest graph.Manifest) (graph.Plan, error) {
+func (supervisor *Supervisor) Plan(ctx context.Context, manifest graph.Manifest, preview string) (graph.Plan, error) {
 	return invoke(ctx, supervisor, func(engine *engine) (graph.Plan, error) {
 		_, _, plan, err := engine.plan(manifest)
+		if err == nil && preview != "" {
+			if plan.Preview != preview {
+				return graph.Plan{}, newProblem("preview-conflict", "preview credential does not bind this active and target manifest")
+			}
+			return plan, nil
+		}
 		return plan, err
 	})
 }
 
-func (supervisor *Supervisor) Apply(ctx context.Context, manifest graph.Manifest) (graph.Plan, error) {
-	return invoke(ctx, supervisor, func(engine *engine) (graph.Plan, error) { return engine.apply(manifest) })
+func (supervisor *Supervisor) Apply(ctx context.Context, manifest graph.Manifest, preview string) (graph.Plan, error) {
+	return invoke(ctx, supervisor, func(engine *engine) (graph.Plan, error) {
+		return engine.apply(manifest, preview)
+	})
 }
 
 type OperatorResult struct {
@@ -345,14 +353,20 @@ func (engine *engine) plan(input graph.Manifest) (graph.Manifest, *graph.Topolog
 	if err != nil {
 		return graph.Manifest{}, nil, graph.Plan{}, newProblem("revision-conflict", err.Error())
 	}
+	plan.Preview = graph.PreviewCredential(engine.topology, topology)
 	return normalized, topology, plan, nil
 }
 
-func (engine *engine) recordManifest(next *state.Snapshot, plan graph.Plan) {
-	next.Append(state.Receipt{
+func (engine *engine) recordManifest(next *state.Snapshot, plan graph.Plan, preview string) {
+	receipt := state.Receipt{
 		At: engine.now(), Kind: "manifest-applied", Revision: plan.To,
 		Cause: fmt.Sprintf("%d added, %d changed, %d removed", len(plan.Add), len(plan.Changed), len(plan.Remove)),
-	})
+	}
+	if preview != "" {
+		stored := graph.ClonePlan(plan)
+		receipt.Preview, receipt.Plan = preview, &stored
+	}
+	next.Append(receipt)
 	for _, name := range plan.Release {
 		instance, exists := next.Instances[name]
 		if exists && !instance.Phase.Active() {
@@ -361,14 +375,41 @@ func (engine *engine) recordManifest(next *state.Snapshot, plan graph.Plan) {
 	}
 }
 
-func (engine *engine) apply(input graph.Manifest) (graph.Plan, error) {
+func (engine *engine) apply(input graph.Manifest, preview string) (graph.Plan, error) {
 	manifest, topology, plan, err := engine.plan(input)
-	if err != nil || plan.From == plan.To {
-		return plan, err
+	if err != nil {
+		var problem *Problem
+		if !errors.As(err, &problem) || problem.Kind != "revision-conflict" || preview == "" {
+			return graph.Plan{}, err
+		}
+		// A submitted revision older than the active one is usually a replayed
+		// preview whose target stopped being current. Report the credential
+		// conflict rather than a bare revision conflict, still writing nothing.
+		if _, replayed := engine.current.AppliedPreview(preview); replayed {
+			return graph.Plan{}, newProblem("preview-conflict",
+				"the preview was already applied and its target is no longer the current revision")
+		}
+		return graph.Plan{}, err
+	}
+	if preview != "" {
+		if receipt, replayed := engine.current.AppliedPreview(preview); replayed {
+			if engine.onTarget(receipt.Revision, graph.Digest(manifest)) {
+				return graph.ClonePlan(*receipt.Plan), nil
+			}
+			return graph.Plan{}, newProblem("preview-conflict",
+				"the preview was already applied and its target is no longer the current revision")
+		}
+		if plan.Preview != preview {
+			return graph.Plan{}, newProblem("preview-conflict",
+				"preview credential no longer binds the current and target manifest")
+		}
+	}
+	if plan.From == plan.To {
+		return plan, nil
 	}
 	next := engine.current.Clone()
 	next.SetManifest(manifest)
-	engine.recordManifest(&next, plan)
+	engine.recordManifest(&next, plan, preview)
 	for _, name := range plan.Remove {
 		if instance, exists := next.Instances[name]; exists && !instance.Phase.Active() {
 			delete(next.Instances, name)
@@ -382,6 +423,14 @@ func (engine *engine) apply(input graph.Manifest) (graph.Plan, error) {
 		engine.wantStop(name, stopIntent{cause: "manifest-changed"})
 	}
 	return plan, nil
+}
+
+// onTarget reports whether the active manifest is exactly the revision and
+// normalized contents that an earlier preview committed.
+func (engine *engine) onTarget(revision uint64, digest string) bool {
+	return engine.topology != nil && engine.topology.Revision() == revision &&
+		engine.current.ManifestDigest == digest && engine.current.Manifest != nil &&
+		graph.Digest(*engine.current.Manifest) == digest
 }
 
 func (engine *engine) pause(name string, paused bool) (OperatorResult, error) {

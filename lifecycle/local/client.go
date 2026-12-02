@@ -43,6 +43,10 @@ func NewClient(directory string) (*Client, error) {
 func (client *Client) Close() { client.http.CloseIdleConnections() }
 
 func perform[T any](ctx context.Context, client *Client, method, path string, args url.Values, input any) (T, error) {
+	return performWithPreview[T](ctx, client, method, path, args, input, "")
+}
+
+func performWithPreview[T any](ctx context.Context, client *Client, method, path string, args url.Values, input any, preview string) (T, error) {
 	var result T
 	var body io.Reader
 	if input != nil {
@@ -60,6 +64,9 @@ func perform[T any](ctx context.Context, client *Client, method, path string, ar
 	request.Header.Set("Accept", "application/json")
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
+	}
+	if preview != "" {
+		request.Header.Set(PreviewHeader, preview)
 	}
 	response, err := client.http.Do(request)
 	if err != nil {
@@ -160,12 +167,12 @@ func (client *Client) Resume(ctx context.Context, service string) (lifecycle.Ope
 	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/services/"+service+"/resume", nil, nil)
 }
 
-func (client *Client) Plan(ctx context.Context, manifest graph.Manifest) (graph.Plan, error) {
-	return perform[graph.Plan](ctx, client, http.MethodPost, "/plan", nil, manifest)
+func (client *Client) Plan(ctx context.Context, manifest graph.Manifest, preview string) (graph.Plan, error) {
+	return performWithPreview[graph.Plan](ctx, client, http.MethodPost, "/plan", nil, manifest, preview)
 }
 
-func (client *Client) Apply(ctx context.Context, manifest graph.Manifest) (graph.Plan, error) {
-	return perform[graph.Plan](ctx, client, http.MethodPost, "/apply", nil, manifest)
+func (client *Client) Apply(ctx context.Context, manifest graph.Manifest, preview string) (graph.Plan, error) {
+	return performWithPreview[graph.Plan](ctx, client, http.MethodPost, "/apply", nil, manifest, preview)
 }
 
 func (client *Client) Inspect(ctx context.Context, service string, generation uint64) (lifecycle.Inspection, error) {

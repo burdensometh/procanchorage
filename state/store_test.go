@@ -112,3 +112,45 @@ func BenchmarkCurrentOwnerWithRetiredListeners(b *testing.B) {
 		}
 	}
 }
+
+func TestPreviewReceiptSurvivesDecodeAndAnswersReplay(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	writer, err := OpenWriter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	at := time.Now().UTC()
+	manifest, err := graph.Normalize(graph.Manifest{Version: 1, Revision: 2, Services: map[string]graph.Service{
+		"a": {Command: []string{"/bin/true"}, Disabled: true},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := writer.Snapshot()
+	model.SetManifest(manifest)
+	topology, err := graph.Build(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := graph.Plan{From: 1, To: 2, Preview: graph.PreviewCredential(nil, topology)}
+	stored := graph.ClonePlan(plan)
+	model.Append(Receipt{Kind: "manifest-applied", At: at, Revision: 2, Preview: stored.Preview, Plan: &stored})
+	if err := writer.Save(model); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, present := reloaded.AppliedPreview(stored.Preview)
+	if !present || receipt.Plan == nil || receipt.Plan.Preview != stored.Preview {
+		t.Fatalf("persisted preview = %+v, present=%t", receipt, present)
+	}
+	// A receipt with a credential but without its plan is malformed.
+	corrupted := reloaded.Clone()
+	corrupted.Receipts[len(corrupted.Receipts)-1].Plan = nil
+	if err := corrupted.Validate(); err == nil {
+		t.Fatal("validated a preview receipt without its plan")
+	}
+}

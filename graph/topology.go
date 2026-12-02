@@ -2,6 +2,8 @@ package graph
 
 import (
 	"container/heap"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
@@ -197,6 +199,48 @@ type Plan struct {
 	Add     []string `json:"add"`
 	Changed []string `json:"changed"`
 	Release []string `json:"release"`
+	Preview string   `json:"preview,omitempty"`
+}
+
+// PreviewCredential binds a preview to the exact active manifest and the exact
+// normalized target manifest. It is a pure function of persisted and supplied
+// data, so a credential issued before a clean restart remains usable as long as
+// the active manifest has not moved.
+func PreviewCredential(old, next *Topology) string {
+	var fromRevision uint64
+	var fromDigest string
+	if old != nil {
+		fromRevision, fromDigest = old.Revision(), Digest(old.manifest)
+	}
+	toRevision, toDigest := next.Revision(), Digest(next.manifest)
+	sum := sha256.Sum256([]byte(fmt.Sprintf(
+		"procanchorage-preview-v1\nfrom=%d:%s\nto=%d:%s",
+		fromRevision, fromDigest, toRevision, toDigest,
+	)))
+	return hex.EncodeToString(sum[:])
+}
+
+// ValidPreview reports whether raw is a credential produced by
+// PreviewCredential, which is a lowercase SHA-256 digest.
+func ValidPreview(raw string) bool {
+	if len(raw) != sha256.Size*2 {
+		return false
+	}
+	for _, char := range raw {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func ClonePlan(plan Plan) Plan {
+	plan.Stop = slices.Clone(plan.Stop)
+	plan.Remove = slices.Clone(plan.Remove)
+	plan.Add = slices.Clone(plan.Add)
+	plan.Changed = slices.Clone(plan.Changed)
+	plan.Release = slices.Clone(plan.Release)
+	return plan
 }
 
 func Compare(old, next *Topology) (Plan, error) {

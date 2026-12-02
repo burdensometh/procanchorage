@@ -19,6 +19,10 @@ import (
 
 const apiVersion = "/v1"
 
+// PreviewHeader carries an optional preview credential on plan and apply
+// requests. Lowercase because it reaches the handler through net/http.
+const PreviewHeader = "X-ProcAnchorage-Preview"
+
 type Server struct {
 	http     *http.Server
 	listener *net.UnixListener
@@ -236,6 +240,11 @@ func (h handler) apply(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (h handler) manifest(writer http.ResponseWriter, request *http.Request, apply bool) {
+	preview, err := previewHeader(request)
+	if err != nil {
+		respond(writer, nil, invalid(err.Error()))
+		return
+	}
 	body := http.MaxBytesReader(writer, request.Body, graph.MaxManifest+1)
 	defer body.Close()
 	manifest, err := graph.Decode(body)
@@ -245,11 +254,29 @@ func (h handler) manifest(writer http.ResponseWriter, request *http.Request, app
 	}
 	var result graph.Plan
 	if apply {
-		result, err = h.supervisor.Apply(request.Context(), manifest)
+		result, err = h.supervisor.Apply(request.Context(), manifest, preview)
 	} else {
-		result, err = h.supervisor.Plan(request.Context(), manifest)
+		result, err = h.supervisor.Plan(request.Context(), manifest, preview)
 	}
 	respond(writer, result, err)
+}
+
+func previewHeader(request *http.Request) (string, error) {
+	values := request.Header.Values(PreviewHeader)
+	switch len(values) {
+	case 0:
+		return "", nil
+	case 1:
+		if values[0] == "" {
+			return "", nil
+		}
+		if !graph.ValidPreview(values[0]) {
+			return "", errors.New("preview credential must be a 64-character lowercase hexadecimal digest")
+		}
+		return values[0], nil
+	default:
+		return "", errors.New("preview credential may appear only once")
+	}
 }
 
 func strictQuery(request *http.Request, keys ...string) (url.Values, error) {
@@ -322,7 +349,7 @@ func statusFor(kind string) int {
 	switch kind {
 	case "bad-request", "invalid-manifest", "invalid-topology":
 		return http.StatusBadRequest
-	case "revision-conflict":
+	case "revision-conflict", "preview-conflict":
 		return http.StatusConflict
 	case "not-running", "not-found":
 		return http.StatusNotFound

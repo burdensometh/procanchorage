@@ -80,20 +80,22 @@ type Lease struct {
 }
 
 type Receipt struct {
-	Seq        uint64     `json:"seq"`
-	At         time.Time  `json:"at"`
-	Kind       string     `json:"kind"`
-	Service    string     `json:"service,omitempty"`
-	Generation uint64     `json:"generation,omitempty"`
-	Revision   uint64     `json:"revision,omitempty"`
-	Identity   *Identity  `json:"identity,omitempty"`
-	Lease      uint64     `json:"lease,omitempty"`
-	Phase      Phase      `json:"phase,omitempty"`
-	Cause      string     `json:"cause,omitempty"`
-	Health     *Health    `json:"health,omitempty"`
-	ExitCode   *int       `json:"exit_code,omitempty"`
-	Signal     string     `json:"signal,omitempty"`
-	RetryAt    *time.Time `json:"retry_at,omitempty"`
+	Seq        uint64      `json:"seq"`
+	At         time.Time   `json:"at"`
+	Kind       string      `json:"kind"`
+	Service    string      `json:"service,omitempty"`
+	Generation uint64      `json:"generation,omitempty"`
+	Revision   uint64      `json:"revision,omitempty"`
+	Identity   *Identity   `json:"identity,omitempty"`
+	Lease      uint64      `json:"lease,omitempty"`
+	Phase      Phase       `json:"phase,omitempty"`
+	Cause      string      `json:"cause,omitempty"`
+	Health     *Health     `json:"health,omitempty"`
+	ExitCode   *int        `json:"exit_code,omitempty"`
+	Signal     string      `json:"signal,omitempty"`
+	RetryAt    *time.Time  `json:"retry_at,omitempty"`
+	Preview    string      `json:"preview,omitempty"`
+	Plan       *graph.Plan `json:"plan,omitempty"`
 }
 
 type Snapshot struct {
@@ -222,6 +224,21 @@ func (snap Snapshot) CurrentOwner(address string) (Lease, bool) {
 		}
 	}
 	return Lease{}, false
+}
+
+// AppliedPreview returns the retained manifest-applied receipt that carries the
+// given preview credential, if the credential was already committed.
+func (snap Snapshot) AppliedPreview(preview string) (Receipt, bool) {
+	if preview == "" {
+		return Receipt{}, false
+	}
+	for i := len(snap.Receipts) - 1; i >= 0; i-- {
+		receipt := snap.Receipts[i]
+		if receipt.Kind == "manifest-applied" && receipt.Preview == preview {
+			return receipt, true
+		}
+	}
+	return Receipt{}, false
 }
 
 func (snap Snapshot) Lease(id uint64) (Lease, bool) {
@@ -395,6 +412,25 @@ func (snap Snapshot) validateReceipts() error {
 			(receipt.Service != "" && !graph.ValidName(receipt.Service)) ||
 			receipt.Generation > snap.LastGeneration || receipt.Lease > snap.LastLease {
 			return fmt.Errorf("invalid receipt at sequence %d", expected)
+		}
+		if receipt.Plan != nil {
+			if receipt.Kind != "manifest-applied" || receipt.Preview == "" ||
+				receipt.Plan.From > receipt.Plan.To || receipt.Plan.To != receipt.Revision ||
+				receipt.Plan.Preview != receipt.Preview {
+				return fmt.Errorf("receipt at sequence %d carries an inconsistent preview plan", expected)
+			}
+			for _, names := range [][]string{
+				receipt.Plan.Stop, receipt.Plan.Remove, receipt.Plan.Add,
+				receipt.Plan.Changed, receipt.Plan.Release,
+			} {
+				for _, name := range names {
+					if !graph.ValidName(name) {
+						return fmt.Errorf("preview plan at sequence %d names an invalid service", expected)
+					}
+				}
+			}
+		} else if receipt.Preview != "" {
+			return fmt.Errorf("receipt at sequence %d carries a preview without its plan", expected)
 		}
 		expected++
 	}

@@ -102,3 +102,48 @@ func BenchmarkBuildAndCompareWideGraph(b *testing.B) {
 		}
 	}
 }
+
+func TestPreviewCredentialBindsBothManifests(t *testing.T) {
+	base := Manifest{Version: 1, Revision: 1, Services: map[string]Service{"a": unitService()}}
+	old, err := Build(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Revision = 2
+	next, err := Build(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := PreviewCredential(old, next)
+	if !ValidPreview(credential) {
+		t.Fatalf("credential = %q", credential)
+	}
+	if again := PreviewCredential(old, next); again != credential {
+		t.Fatalf("credential is not deterministic: %q, %q", credential, again)
+	}
+	// Changing the target contents at the same revision must change it.
+	base.Services["a"] = Service{Command: []string{"/bin/false"}}
+	changed, err := Build(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other := PreviewCredential(old, changed); other == credential {
+		t.Fatal("credential ignores target contents")
+	}
+	// Changing the current manifest must change it too.
+	base.Revision = 1
+	base.Services["a"] = unitService()
+	otherBase := Manifest{Version: 1, Revision: 3, Services: map[string]Service{"a": unitService()}}
+	otherOld, err := Build(otherBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other := PreviewCredential(otherOld, next); other == credential {
+		t.Fatal("credential ignores current manifest")
+	}
+	for _, raw := range []string{"", "xyz", "ABCDEF", credential + "0"} {
+		if ValidPreview(raw) {
+			t.Fatalf("validated malformed credential %q", raw)
+		}
+	}
+}

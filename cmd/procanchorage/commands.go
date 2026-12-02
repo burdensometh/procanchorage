@@ -126,8 +126,12 @@ func (app application) modifyManifest(ctx context.Context, name string, args []s
 	flags := app.flags(name, "Submit a normalized v1 manifest to the local supervisor.")
 	opts := bindConnection(flags)
 	path := flags.String("manifest", "", "v1 manifest JSON path, or - for standard input")
+	preview := flags.String("preview", "", "preview credential from plan, binding the current and target manifest")
 	if err := parseFlags(flags, args); err != nil {
 		return ignoreHelp(err)
+	}
+	if *preview != "" && !graph.ValidPreview(*preview) {
+		return fmt.Errorf("%w: --preview must be a 64-character lowercase hexadecimal digest", errUsage)
 	}
 	manifest, err := app.manifest(*path)
 	if err != nil {
@@ -135,9 +139,9 @@ func (app application) modifyManifest(ctx context.Context, name string, args []s
 	}
 	data, err := withClient(ctx, opts, func(ctx context.Context, client *local.Client) (graph.Plan, error) {
 		if name == "plan" {
-			return client.Plan(ctx, manifest)
+			return client.Plan(ctx, manifest, *preview)
 		}
-		return client.Apply(ctx, manifest)
+		return client.Apply(ctx, manifest, *preview)
 	})
 	return output(app, data, err)
 }

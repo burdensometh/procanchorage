@@ -36,6 +36,9 @@ func (engine *engine) step(ctx context.Context) error {
 	if err := engine.probeDue(ctx); err != nil {
 		return err
 	}
+	if err := engine.armBudgetGates(ctx); err != nil {
+		return err
+	}
 	engine.cascade()
 	if err := engine.dispatchStops(engine.now()); err != nil {
 		return err
@@ -76,7 +79,48 @@ func (engine *engine) canStart(name string, at time.Time) bool {
 		(previous.RetryAt != nil && at.Before(*previous.RetryAt))) {
 		return false
 	}
+	if found && previous.Phase == state.Backoff && engine.budgetBlocked(name, at) {
+		return false
+	}
 	return len(engine.topology.Blockers(name, engine.isReady)) == 0
+}
+
+// budgetBlocked reports whether a backoff service must remain parked because
+// its rolling restart budget has no free slot.
+func (engine *engine) budgetBlocked(name string, at time.Time) bool {
+	spec, found := engine.topology.Service(name)
+	if !found || !budgeted(spec) {
+		return false
+	}
+	ledger, exists := engine.current.Ledgers[name]
+	if !exists {
+		return false
+	}
+	available, _ := ledger.Available(at)
+	return !available
+}
+
+// armBudgetGates persists a fresh suppression receipt for backoff services
+// whose retry time has been reached but whose budget is still exhausted. This
+// covers reopen and manifest revisions, where the in-memory suppression from
+// the original exit is gone. It runs at most one state commit per tick.
+func (engine *engine) armBudgetGates(ctx context.Context) error {
+	at := engine.now()
+	for _, name := range engine.topology.Order() {
+		if ctx.Err() != nil {
+			return nil
+		}
+		record, found := engine.current.Instances[name]
+		if !found || record.Phase != state.Backoff || record.RetryAt == nil ||
+			at.Before(*record.RetryAt) || !engine.budgetBlocked(name, at) {
+			continue
+		}
+		next := engine.current.Clone()
+		if engine.gateBudget(&next, name, at) {
+			return engine.save(next)
+		}
+	}
+	return nil
 }
 
 func (engine *engine) startChild(ctx context.Context, name string, at time.Time) error {
@@ -154,7 +198,7 @@ func (engine *engine) pruneLogs() {
 
 func (engine *engine) startFailed(next state.Snapshot, record state.Instance, spec graph.Service, operation string, cause error) error {
 	record.Cause = operation + ": " + cause.Error()
-	engine.setOutcome(&record, spec, true, engine.now())
+	engine.setOutcome(&next, &record, spec, true, engine.now())
 	next.Record("child-start-failed", engine.now(), record)
 	return engine.save(next)
 }
@@ -186,10 +230,10 @@ func (engine *engine) finish(name string, live *child, exit runtime.Exit) error 
 		record.RetryAt, record.FinishedAt, record.Failures = nil, state.Time(at), 0
 	case planned:
 		record.Cause = intent.cause
-		engine.setOutcome(&record, live.spec, true, at)
+		engine.setOutcome(&next, &record, live.spec, true, at)
 	default:
 		record.Cause = explainExit(exit)
-		engine.setOutcome(&record, live.spec, !exit.Succeeded(), at)
+		engine.setOutcome(&next, &record, live.spec, !exit.Succeeded(), at)
 	}
 	next.Record("child-exited", at, record)
 	if !engine.topology.Has(name) {
@@ -219,7 +263,7 @@ func explainExit(exit runtime.Exit) string {
 	}
 }
 
-func (engine *engine) setOutcome(record *state.Instance, spec graph.Service, failed bool, at time.Time) {
+func (engine *engine) setOutcome(next *state.Snapshot, record *state.Instance, spec graph.Service, failed bool, at time.Time) {
 	record.FinishedAt = state.Time(at)
 	policy := spec.Restart
 	if !engine.desired(record.Service) ||
@@ -232,7 +276,18 @@ func (engine *engine) setOutcome(record *state.Instance, spec graph.Service, fai
 	}
 	record.Failures = min(record.Failures, 63) + 1
 	delay := backoff(graph.Milliseconds(policy.BaseMS), graph.Milliseconds(policy.MaximumMS), record.Failures)
-	record.Phase, record.RetryAt = state.Backoff, state.Time(at.Add(delay))
+	// Only abnormal exits consume the rolling restart budget. A clean exit
+	// restarting under mode "always" and every operator/planned stop bypass it.
+	retryAt := at.Add(delay)
+	if failed {
+		var suppressed bool
+		retryAt, suppressed = engine.admitRestart(next, record, spec, at, retryAt)
+		if suppressed {
+			record.Phase, record.RetryAt = state.Backoff, state.Time(retryAt)
+			return
+		}
+	}
+	record.Phase, record.RetryAt = state.Backoff, state.Time(retryAt)
 }
 
 func (engine *engine) probeDue(ctx context.Context) error {

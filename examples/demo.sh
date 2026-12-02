@@ -30,7 +30,12 @@ manifest = {
     "services": {
         "origin": {
             "command": [worker, "--exit-file", root + "/exit"],
-            "restart": {"base_ms": 550, "maximum_ms": 900},
+            "restart": {
+                "base_ms": 550, "maximum_ms": 900,
+                # At most two abnormal-exit restarts inside any five-second
+                # rolling window; further exits are held until a slot frees.
+                "budget": {"limit": 2, "window_ms": 5000},
+            },
         },
         "client": {"command": [worker], "after": ["origin"]},
     },
@@ -75,6 +80,8 @@ assert state["version"] == state["launch_manifest"]["version"] == 1
 assert load("export") == state["launch_manifest"]
 assert all("retired_at" in lease for lease in state["listeners"])
 assert all(item["verdict"] == "live" for item in load("audit")["processes"])
+assert "restart_ledgers" in state and state["restart_ledgers"]["origin"]["limit"] == 2
+assert any(r["kind"] == "restart-charged" for r in state["receipts"])
 details = {
     "initial_generations": first,
     "restarted_generations": second,
@@ -82,6 +89,7 @@ details = {
     "v1_receipts": state["last_sequence"],
     "retired_listener_leases": len(state["listeners"]),
     "controlled_exit_recorded": any(r.get("exit_code") == 42 for r in state["receipts"]),
+    "restart_budget": state["restart_ledgers"]["origin"],
 }
 assert details["controlled_exit_recorded"]
 print(json.dumps(details, indent=2))

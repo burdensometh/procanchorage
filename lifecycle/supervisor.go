@@ -135,6 +135,9 @@ func (engine *engine) bootstrap(initial *graph.Manifest) error {
 		if err != nil {
 			return fmt.Errorf("load v1 topology: %w", err)
 		}
+		// Reopen keeps the persisted charges; this only fills ledgers added by a
+		// newer build and drops ones whose budget configuration was removed.
+		engine.syncLedgers(&next)
 	}
 	if initial != nil {
 		normalized, err := graph.Normalize(*initial)
@@ -152,6 +155,7 @@ func (engine *engine) bootstrap(initial *graph.Manifest) error {
 		if plan.To != plan.From {
 			next.SetManifest(normalized)
 			engine.topology = topology
+			engine.syncLedgers(&next)
 			engine.recordManifest(&next, plan)
 		}
 	}
@@ -368,6 +372,7 @@ func (engine *engine) apply(input graph.Manifest) (graph.Plan, error) {
 	}
 	next := engine.current.Clone()
 	next.SetManifest(manifest)
+	engine.syncLedgers(&next)
 	engine.recordManifest(&next, plan)
 	for _, name := range plan.Remove {
 		if instance, exists := next.Instances[name]; exists && !instance.Phase.Active() {
@@ -403,7 +408,13 @@ func (engine *engine) pause(name string, paused bool) (OperatorResult, error) {
 	} else {
 		delete(next.Paused, name)
 		if reset {
-			engine.makeEligible(&next, instance)
+			// Resume must not pardon a consumed rolling budget: if the window
+			// still has no free slot, keep the suppression and its release time.
+			if engine.rearmBudgetOnResume(&next, name) {
+				reset = false
+			} else {
+				engine.makeEligible(&next, instance)
+			}
 		}
 	}
 	next.Append(state.Receipt{Kind: event, At: engine.now(), Service: name, Revision: engine.topology.Revision()})

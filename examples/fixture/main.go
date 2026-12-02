@@ -22,17 +22,19 @@ import (
 var ticketPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}$")
 
 type controls struct {
-	healthFile string
-	exitFile   string
-	workDir    string
-	stopDelay  time.Duration
-	ignoreTERM bool
+	healthFile    string
+	exitFile      string
+	cleanExitFile string
+	workDir       string
+	stopDelay     time.Duration
+	ignoreTERM    bool
 }
 
 func main() {
 	var options controls
 	flag.StringVar(&options.healthFile, "health-file", "", "read optional probe response mode from this file")
 	flag.StringVar(&options.exitFile, "exit-file", "", "consume this file and exit with status 42")
+	flag.StringVar(&options.cleanExitFile, "clean-exit-file", "", "consume this file and exit cleanly with status 0")
 	flag.StringVar(&options.workDir, "work-dir", "", "use a private directory for in-flight request control")
 	flag.DurationVar(&options.stopDelay, "stop-delay", 0, "delay teardown after closing the listener")
 	flag.BoolVar(&options.ignoreTERM, "ignore-term", false, "suppress graceful termination for proof of escalation")
@@ -88,6 +90,9 @@ func main() {
 	if options.exitFile != "" {
 		go waitForExit(options.exitFile)
 	}
+	if options.cleanExitFile != "" {
+		go waitForCleanExit(options.cleanExitFile)
+	}
 	for {
 		select {
 		case err := <-finished:
@@ -123,6 +128,17 @@ func waitForExit(path string) {
 		if err := os.Remove(path); err == nil {
 			fmt.Println("fixture controlled exit 42")
 			os.Exit(42)
+		}
+	}
+}
+
+func waitForCleanExit(path string) {
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		if err := os.Remove(path); err == nil {
+			fmt.Println("fixture controlled clean exit 0")
+			os.Exit(0)
 		}
 	}
 }

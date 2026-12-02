@@ -25,6 +25,14 @@ The built-in help lists every command and option. The HTTP API on `control.sock`
 
 Set the top-level `version` to 1, give each changed declaration a higher positive `revision`, and provide the named `services` object. Each service requires `command` with a clean absolute executable path. Optional `after` entries name readiness dependencies, `listen` selects a numeric loopback address (default `127.0.0.1:0`), and `env` supplies explicit child environment values. The child receives a minimal environment. Optional `probe`, `restart`, and `stop_ms` fields configure timing. See the generated manifest in the demo or send a manifest to `validate --manifest -`.
 
+### Rolling restart budget
+
+`restart.budget` is optional and bounds automatic restarts after abnormal exits inside a rolling window:
+
+    "restart": {"mode": "on-failure", "budget": {"limit": 3, "window_ms": 30000}}
+
+With a budget present, at most `limit` automatic restarts are admitted within any trailing `window_ms` interval. The window must be at least as long as `restart.maximum_ms`. Only abnormal exits that the restart policy would act on consume a slot: operator pause/resume, manifest-driven stops, supervisor shutdown, and clean exits under any mode never deduct the budget. When the budget is exhausted the service stays in `backoff`, its `cause` records `restart-budget-exhausted`, and the status view reports the suppression reason together with `earliest_release_at`, the time the oldest charge ages out and frees a slot. Deducted charges persist in the v1 document, so closing and reopening the supervisor (or applying a new revision that keeps the budget) continues judging against the same consumed quota; each abnormal generation is charged at most once even if its exit is reprocessed. At the release time exactly one new instance enters the normal dependency convergence, and its dependencies must still be ready.
+
 The supervisor hands the child a listening TCP socket at FD 3 and a start gate at FD 4. The child waits for a single byte with value 1 before accepting requests. This gate follows the persisted starting receipt. A child built in Go can call `runtime.AcceptInherited` to perform that handoff. A successful readiness response on `/ready` (configurable) requires the `X-ProcAnchorage-Generation` and `X-ProcAnchorage-Pid` headers. The supervisor checks the Linux boot ID, PID and start ticks before and after measuring HTTP readiness. The child handles SIGTERM for graceful shutdown. ProcAnchorage sends SIGKILL if the process exceeds its stop deadline.
 
 Use binaries and configurations you trust. The service is a direct child in the supervisor's PID namespace. Application-defined descendants and external services have separate lifecycles.

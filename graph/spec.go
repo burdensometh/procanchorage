@@ -53,10 +53,19 @@ type Probe struct {
 }
 
 type Restart struct {
-	Mode      string `json:"mode"`
-	BaseMS    int    `json:"base_ms"`
-	MaximumMS int    `json:"maximum_ms"`
-	StableMS  int    `json:"stable_ms"`
+	Mode      string         `json:"mode"`
+	BaseMS    int            `json:"base_ms"`
+	MaximumMS int            `json:"maximum_ms"`
+	StableMS  int            `json:"stable_ms"`
+	Budget    *RestartBudget `json:"budget,omitempty"`
+}
+
+// RestartBudget bounds automatic restarts after abnormal exits. At most Limit
+// restarts are admitted inside any rolling WindowMS interval. The zero pointer
+// means automatic restarts are not budgeted.
+type RestartBudget struct {
+	Limit    int `json:"limit"`
+	WindowMS int `json:"window_ms"`
 }
 
 func Decode(reader io.Reader) (Manifest, error) {
@@ -215,6 +224,24 @@ func normalizeRestart(restart *Restart) error {
 	if restart.BaseMS > restart.MaximumMS {
 		return errors.New("restart base exceeds the maximum")
 	}
+	return normalizeRestartBudget(restart)
+}
+
+func normalizeRestartBudget(restart *Restart) error {
+	if restart.Budget == nil {
+		return nil
+	}
+	budget := *restart.Budget
+	if budget.Limit < 1 || budget.Limit > 64 {
+		return errors.New("restart.budget.limit must be in [1, 64]")
+	}
+	if budget.WindowMS < 100 || budget.WindowMS > 86400000 {
+		return errors.New("restart.budget.window_ms must be in [100, 86400000] milliseconds")
+	}
+	if budget.WindowMS < restart.MaximumMS {
+		return errors.New("restart.budget.window_ms must cover the restart maximum backoff")
+	}
+	restart.Budget = &budget
 	return nil
 }
 

@@ -79,6 +79,75 @@ type Lease struct {
 	RetiredAt  *time.Time `json:"retired_at,omitempty"`
 }
 
+// RestartCharge records one automatic restart admitted after an abnormal exit.
+// Charges expire once their age reaches the configured budget window.
+type RestartCharge struct {
+	Generation uint64    `json:"generation"`
+	At         time.Time `json:"at"`
+}
+
+// RestartLedger is the durable per-service rolling restart budget. It survives
+// supervisor reopen, so a closed and reopened supervisor keeps judging against
+// the same already-deducted charges.
+type RestartLedger struct {
+	Limit    int             `json:"limit"`
+	WindowMS int             `json:"window_ms"`
+	Charges  []RestartCharge `json:"charges"`
+}
+
+// Window returns the configured rolling budget window.
+func (ledger RestartLedger) Window() time.Duration {
+	return time.Duration(ledger.WindowMS) * time.Millisecond
+}
+
+// activeCharges returns the charges still inside the rolling window at now. A
+// charge ages out exactly when now reaches charge.At + window.
+func (ledger RestartLedger) activeCharges(now time.Time) []RestartCharge {
+	cutoff := now.Add(-ledger.Window())
+	active := make([]RestartCharge, 0, len(ledger.Charges))
+	for _, charge := range ledger.Charges {
+		if charge.At.After(cutoff) {
+			active = append(active, charge)
+		}
+	}
+	return active
+}
+
+// prune drops charges that have aged out of the rolling window at now.
+func (ledger *RestartLedger) prune(now time.Time) {
+	ledger.Charges = ledger.activeCharges(now)
+}
+
+// Charge admits one automatic restart for generation. It is idempotent per
+// generation: reprocessing the same abnormal exit cannot deduct the budget
+// twice. It reports whether a new charge was recorded.
+func (ledger *RestartLedger) Charge(generation uint64, now time.Time) bool {
+	ledger.prune(now)
+	for _, existing := range ledger.Charges {
+		if existing.Generation == generation {
+			return false
+		}
+	}
+	ledger.Charges = append(ledger.Charges, RestartCharge{Generation: generation, At: now.UTC()})
+	return true
+}
+
+// Available reports whether a restart can be admitted at now and, when it
+// cannot, the earliest time the oldest active charge ages out and frees a
+// slot. A value receiver means this never mutates the persisted ledger.
+func (ledger RestartLedger) Available(now time.Time) (bool, time.Time) {
+	active := ledger.activeCharges(now)
+	if len(active) < ledger.Limit {
+		return true, time.Time{}
+	}
+	return false, active[0].At.Add(ledger.Window())
+}
+
+// Used reports the number of charges currently inside the rolling window.
+func (ledger RestartLedger) Used(now time.Time) int {
+	return len(ledger.activeCharges(now))
+}
+
 type Receipt struct {
 	Seq        uint64     `json:"seq"`
 	At         time.Time  `json:"at"`
@@ -97,24 +166,26 @@ type Receipt struct {
 }
 
 type Snapshot struct {
-	Version        int                 `json:"version"`
-	Manifest       *graph.Manifest     `json:"launch_manifest,omitempty"`
-	ManifestDigest string              `json:"manifest_sha256,omitempty"`
-	Supervisor     *Identity           `json:"supervisor,omitempty"`
-	Paused         map[string]bool     `json:"paused"`
-	Instances      map[string]Instance `json:"instances"`
-	Leases         []Lease             `json:"listeners"`
-	Receipts       []Receipt           `json:"receipts"`
-	LastSequence   uint64              `json:"last_sequence"`
-	LastGeneration uint64              `json:"last_generation"`
-	LastLease      uint64              `json:"last_lease"`
+	Version        int                      `json:"version"`
+	Manifest       *graph.Manifest          `json:"launch_manifest,omitempty"`
+	ManifestDigest string                   `json:"manifest_sha256,omitempty"`
+	Supervisor     *Identity                `json:"supervisor,omitempty"`
+	Paused         map[string]bool          `json:"paused"`
+	Instances      map[string]Instance      `json:"instances"`
+	Ledgers        map[string]RestartLedger `json:"restart_ledgers,omitempty"`
+	Leases         []Lease                  `json:"listeners"`
+	Receipts       []Receipt                `json:"receipts"`
+	LastSequence   uint64                   `json:"last_sequence"`
+	LastGeneration uint64                   `json:"last_generation"`
+	LastLease      uint64                   `json:"last_lease"`
 }
 
 func Empty() Snapshot {
 	return Snapshot{
 		Version: Version,
 		Paused:  make(map[string]bool), Instances: make(map[string]Instance),
-		Leases: make([]Lease, 0), Receipts: make([]Receipt, 0),
+		Ledgers: make(map[string]RestartLedger),
+		Leases:  make([]Lease, 0), Receipts: make([]Receipt, 0),
 	}
 }
 
@@ -122,6 +193,13 @@ func (snap Snapshot) Clone() Snapshot {
 	out := snap
 	out.Paused = maps.Clone(snap.Paused)
 	out.Instances = maps.Clone(snap.Instances)
+	if snap.Ledgers != nil {
+		out.Ledgers = maps.Clone(snap.Ledgers)
+		for name, ledger := range out.Ledgers {
+			ledger.Charges = slices.Clone(ledger.Charges)
+			out.Ledgers[name] = ledger
+		}
+	}
 	out.Leases = slices.Clone(snap.Leases)
 	out.Receipts = slices.Clone(snap.Receipts)
 	// Identity, time, event data and normalized manifests are immutable values
@@ -135,6 +213,11 @@ func (snap *Snapshot) SetManifest(manifest graph.Manifest) {
 	for name := range snap.Paused {
 		if _, present := manifest.Services[name]; !present {
 			delete(snap.Paused, name)
+		}
+	}
+	for name := range snap.Ledgers {
+		if _, present := manifest.Services[name]; !present {
+			delete(snap.Ledgers, name)
 		}
 	}
 }
@@ -309,7 +392,28 @@ func (snap Snapshot) Validate() error {
 				return fmt.Errorf("invalid pause record for %s", name)
 			}
 		}
-	} else if snap.ManifestDigest != "" || len(snap.Paused) != 0 || len(snap.Instances) != 0 || len(snap.Leases) != 0 {
+		for name, ledger := range snap.Ledgers {
+			service, exists := manifest.Services[name]
+			if !exists {
+				return fmt.Errorf("restart ledger for removed service %s", name)
+			}
+			if service.Restart.Budget == nil {
+				return fmt.Errorf("restart ledger for %s has no configured budget", name)
+			}
+			if ledger.Limit != service.Restart.Budget.Limit || ledger.WindowMS != service.Restart.Budget.WindowMS {
+				return fmt.Errorf("restart ledger for %s disagrees with its manifest budget", name)
+			}
+			if ledger.Limit < 1 || ledger.WindowMS < 1 || len(ledger.Charges) > ledger.Limit {
+				return fmt.Errorf("invalid restart ledger for %s", name)
+			}
+			for _, charge := range ledger.Charges {
+				if charge.Generation == 0 || charge.Generation > snap.LastGeneration || charge.At.IsZero() {
+					return fmt.Errorf("invalid restart charge for %s", name)
+				}
+			}
+		}
+	} else if snap.ManifestDigest != "" || len(snap.Paused) != 0 || len(snap.Instances) != 0 ||
+		len(snap.Ledgers) != 0 || len(snap.Leases) != 0 {
 		return errors.New("state data exists without a v1 launch manifest")
 	}
 	if err := snap.validateLeases(); err != nil {

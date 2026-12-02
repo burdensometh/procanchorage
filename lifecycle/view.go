@@ -21,14 +21,26 @@ type View struct {
 }
 
 type ServiceView struct {
-	Name       string          `json:"name"`
-	Desired    bool            `json:"desired"`
-	Phase      string          `json:"phase"`
-	BlockedBy  []string        `json:"blocked_by,omitempty"`
-	Cause      string          `json:"cause,omitempty"`
-	Endpoint   string          `json:"endpoint,omitempty"`
-	Dependency []string        `json:"after,omitempty"`
-	Instance   *state.Instance `json:"instance,omitempty"`
+	Name       string             `json:"name"`
+	Desired    bool               `json:"desired"`
+	Phase      string             `json:"phase"`
+	BlockedBy  []string           `json:"blocked_by,omitempty"`
+	Cause      string             `json:"cause,omitempty"`
+	Endpoint   string             `json:"endpoint,omitempty"`
+	Dependency []string           `json:"after,omitempty"`
+	Budget     *RestartBudgetView `json:"restart_budget,omitempty"`
+	Instance   *state.Instance    `json:"instance,omitempty"`
+}
+
+// RestartBudgetView reports the durable rolling restart budget for one service.
+type RestartBudgetView struct {
+	Limit           int        `json:"limit"`
+	WindowMS        int        `json:"window_ms"`
+	Used            int        `json:"used"`
+	Available       int        `json:"available"`
+	EarliestRelease *time.Time `json:"earliest_release_at,omitempty"`
+	Suppressed      bool       `json:"suppressed"`
+	SuppressedCause string     `json:"suppressed_cause,omitempty"`
 }
 
 type Stats struct {
@@ -66,6 +78,9 @@ func (engine *engine) serviceView(name string) ServiceView {
 		view.Instance = &instance
 		view.Phase = string(instance.Phase)
 		view.Cause = instance.Cause
+	}
+	if spec.Restart.Budget != nil {
+		view.Budget = engine.budgetView(name, spec, instance, hasInstance)
 	}
 	view.BlockedBy = engine.topology.Blockers(name, engine.isReady)
 	switch {

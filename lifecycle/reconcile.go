@@ -50,21 +50,36 @@ func (engine *engine) startNext(ctx context.Context) error {
 	if len(engine.intents) != 0 {
 		return nil
 	}
-	// V1 runs one startup through its readiness barrier at a time.
-	for _, running := range engine.active {
-		record := engine.current.Instances[running.binding.Owner.Service]
-		if record.Phase == state.Starting && !engine.intendsStop(record.Service) {
-			return nil
-		}
-	}
 	at := engine.now()
 	for _, name := range engine.topology.Order() {
+		if engine.startingCount() >= engine.limits.MaxStarting {
+			return nil
+		}
 		if !engine.canStart(name, at) {
 			continue
 		}
-		return engine.startChild(ctx, name, at)
+		if err := engine.startChild(ctx, name, at); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
 	}
 	return nil
+}
+
+// startingCount tallies created children that still wait for readiness. An
+// exit removes the child from the active set and a startup timeout marks it
+// for stopping, so both release its slot.
+func (engine *engine) startingCount() int {
+	count := 0
+	for _, running := range engine.active {
+		record := engine.current.Instances[running.binding.Owner.Service]
+		if record.Phase == state.Starting && !engine.intendsStop(record.Service) {
+			count++
+		}
+	}
+	return count
 }
 
 func (engine *engine) canStart(name string, at time.Time) bool {

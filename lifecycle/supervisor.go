@@ -90,6 +90,9 @@ func Start(ctx context.Context, journal Journal, initial *graph.Manifest, option
 	if options.Limits.Tick < 5*time.Millisecond || options.Limits.Tick > time.Second {
 		return nil, errors.New("tick must be between 5ms and 1s")
 	}
+	if options.Limits.MaxStarting < 1 || options.Limits.MaxStarting > graph.MaxServices {
+		return nil, fmt.Errorf("max starting must be between 1 and %d", graph.MaxServices)
+	}
 	if options.Clock == nil {
 		options.Clock = wallClock{}
 	}

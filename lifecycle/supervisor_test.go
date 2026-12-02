@@ -21,12 +21,25 @@ func TestManagedFixtureProcess(t *testing.T) {
 	if os.Getenv("CONTROLLED_TEST_CHILD") != "true" {
 		return
 	}
+	if exitMS, _ := strconv.Atoi(os.Getenv("CONTROLLED_TEST_EXIT_MS")); exitMS > 0 {
+		time.Sleep(time.Duration(exitMS) * time.Millisecond)
+		os.Exit(1)
+	}
 	child, err := runtime.AcceptInherited()
 	if err != nil {
 		t.Fatal(err)
 	}
+	// CONTROLLED_TEST_NOT_READY_MS answers 503 until the delay has elapsed,
+	// so probes stay fast and never block the supervising loop.
+	notReadyMS, _ := strconv.Atoi(os.Getenv("CONTROLLED_TEST_NOT_READY_MS"))
+	neverReady := os.Getenv("CONTROLLED_TEST_NEVER_READY") == "1"
+	started := time.Now()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		if neverReady || time.Since(started) < time.Duration(notReadyMS)*time.Millisecond {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set(runtime.PIDHeader, strconv.Itoa(os.Getpid()))
 		w.Header().Set(runtime.GenerationHeader, strconv.FormatUint(child.Generation, 10))
 		w.WriteHeader(http.StatusNoContent)

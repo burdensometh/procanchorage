@@ -192,6 +192,7 @@ func (app application) serve(ctx context.Context, args []string) (result error) 
 	directory := flags.String("state", defaultDirectory, "private supervisor state directory")
 	path := flags.String("manifest", "", "v1 manifest JSON path, or - for standard input")
 	tick := flags.Duration("tick", 25*time.Millisecond, "reconciliation interval")
+	maxStarting := flags.Int("max-starting", 1, "maximum children concurrently created and awaiting readiness")
 	if err := parseFlags(flags, args); err != nil {
 		return ignoreHelp(err)
 	}
@@ -212,7 +213,9 @@ func (app application) serve(ctx context.Context, args []string) (result error) 
 		return err
 	}
 	defer func() { result = errors.Join(result, store.Close()) }()
-	supervisor, err := lifecycle.Start(ctx, store, manifest, lifecycle.Options{Limits: lifecycle.Limits{Tick: *tick}})
+	supervisor, err := lifecycle.Start(ctx, store, manifest, lifecycle.Options{
+		Limits: lifecycle.Limits{Tick: *tick, MaxStarting: *maxStarting},
+	})
 	if err != nil {
 		return err
 	}

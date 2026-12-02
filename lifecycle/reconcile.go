@@ -279,6 +279,7 @@ func (engine *engine) probeChild(ctx context.Context, live *child, record state.
 	live.schedule.Observed(at)
 	kind := "health-sampled"
 	record.Health = &result
+	revokedReady := false
 	switch {
 	case record.Phase == state.Starting && !at.Before(live.schedule.Deadline):
 		engine.wantStop(record.Service, stopIntent{cause: "startup-timeout: " + result.Code, failure: true})
@@ -288,13 +289,27 @@ func (engine *engine) probeChild(ctx context.Context, live *child, record state.
 	case result.Code == health.Ready && record.Phase == state.Starting:
 		record.ReadyAt, record.Phase = state.Time(at), state.Ready
 		kind = "child-ready"
+	case result.Code == health.Ready && record.Phase == state.Ready:
+		kind = "health-sampled"
 	case result.Code != health.Ready && record.Phase == state.Ready:
 		engine.wantStop(record.Service, stopIntent{cause: "health-lost: " + result.Code, failure: true})
 		record.Phase = state.Stopping
 		record.Cause = engine.intents[record.Service].cause
 		kind = "health-revoked"
+		revokedReady = true
 	}
 	next := engine.current.Clone()
+	if revokedReady {
+		// Persist the revocation together with the last successful probe and
+		// this first failed probe in the same snapshot as the receipt.
+		if _, err := next.RevokeReady(record, result, at, record.Cause); err != nil {
+			return err
+		}
+	} else if result.Code == health.Ready {
+		if err := next.ObserveReady(record, result); err != nil {
+			return err
+		}
+	}
 	next.Record(kind, at, record)
 	return engine.save(next)
 }

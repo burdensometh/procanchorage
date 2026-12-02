@@ -29,6 +29,12 @@ func TestManagedFixtureProcess(t *testing.T) {
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(runtime.PIDHeader, strconv.Itoa(os.Getpid()))
 		w.Header().Set(runtime.GenerationHeader, strconv.FormatUint(child.Generation, 10))
+		if path := os.Getenv("CONTROLLED_TEST_REFUSE_FILE"); path != "" {
+			if _, err := os.Stat(path); err == nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	if err := http.Serve(child.Listener, mux); err != nil {
@@ -202,4 +208,65 @@ func TestStartGateRollsBackWhenFirstPublicationFails(t *testing.T) {
 		t.Fatalf("unexpected v1 publication: %d, %d, %d, %v", len(raw.Instances), len(raw.Leases), raw.LastGeneration, err)
 	}
 	t.Logf("refused v1 write rolled back actual pid=%d and endpoint=%s", journal.attempted.Identity.PID, journal.address)
+}
+
+func TestInspectRetainsRevokedReadinessEvidence(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := state.OpenWriter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	refuse := filepath.Join(t.TempDir(), "refuse")
+	manifest := testManifest(t)
+	service := manifest.Services["service"]
+	service.Env["CONTROLLED_TEST_REFUSE_FILE"] = refuse
+	manifest.Services["service"] = service
+	delete(manifest.Services, "dependent")
+	manifest.Services = map[string]graph.Service{"service": service}
+	super, err := Start(context.Background(), store, &manifest, Options{Limits: Limits{Tick: 10 * time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer super.Close()
+	view := awaitView(t, super, allReady)
+	generation := view.Services[0].Instance.Generation
+	if err := os.WriteFile(refuse, []byte("refuse"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	awaitView(t, super, func(view View) bool {
+		instance := view.Services[0].Instance
+		return instance != nil && !instance.Phase.Active() && instance.Generation > generation
+	})
+	report, err := super.Inspect(context.Background(), "service", generation)
+	if err != nil {
+		t.Fatalf("inspect revoked generation: %v", err)
+	}
+	evidence := report.Readiness
+	if evidence == nil || !evidence.Revoked() || evidence.LastSuccess == nil ||
+		evidence.FirstFailure == nil || evidence.FirstFailure.Code != "service-refused" {
+		t.Fatalf("revoked generation lacks both probes: %+v", evidence)
+	}
+	if evidence.RevokedAt == nil || evidence.Cause == "" {
+		t.Fatalf("revocation state not persisted: %+v", evidence)
+	}
+	if err := super.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The same attributable evidence comes back from the offline document.
+	offline, present := state.Inspect(mustRead(t, dir), "service", generation, time.Now())
+	if !present || offline.Readiness == nil || !offline.Readiness.Revoked() ||
+		offline.Readiness.LastSuccess.At != evidence.LastSuccess.At ||
+		offline.Readiness.FirstFailure.At != evidence.FirstFailure.At {
+		t.Fatalf("offline evidence differs: present=%t readiness=%+v", present, offline.Readiness)
+	}
+}
+
+func mustRead(t *testing.T, dir string) state.Snapshot {
+	t.Helper()
+	snapshot, err := state.Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
 }

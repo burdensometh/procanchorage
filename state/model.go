@@ -52,6 +52,23 @@ type Health struct {
 	Detail    string        `json:"detail,omitempty"`
 }
 
+// ReadinessEvidence is the durable, per-generation record of the two probes
+// surrounding a readiness revocation: the last probe that reported ready and
+// the first probe that removed the generation from ready. RevokedAt is set
+// only when that revocation has happened, so the state and both probes are
+// persisted together. It is held on the generation's listener lease, which
+// outlives receipt retention and a supervisor restart.
+type ReadinessEvidence struct {
+	LastSuccess  *Health    `json:"last_success,omitempty"`
+	FirstFailure *Health    `json:"first_failure,omitempty"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	Cause        string     `json:"cause,omitempty"`
+}
+
+func (evidence ReadinessEvidence) Revoked() bool {
+	return evidence.RevokedAt != nil && evidence.FirstFailure != nil
+}
+
 type Instance struct {
 	Service    string     `json:"service"`
 	Generation uint64     `json:"generation"`
@@ -71,12 +88,13 @@ type Instance struct {
 }
 
 type Lease struct {
-	ID         uint64     `json:"id"`
-	Service    string     `json:"service"`
-	Generation uint64     `json:"generation"`
-	Address    string     `json:"address"`
-	GrantedAt  time.Time  `json:"granted_at"`
-	RetiredAt  *time.Time `json:"retired_at,omitempty"`
+	ID         uint64             `json:"id"`
+	Service    string             `json:"service"`
+	Generation uint64             `json:"generation"`
+	Address    string             `json:"address"`
+	GrantedAt  time.Time          `json:"granted_at"`
+	RetiredAt  *time.Time         `json:"retired_at,omitempty"`
+	Evidence   *ReadinessEvidence `json:"readiness_evidence,omitempty"`
 }
 
 type Receipt struct {
@@ -171,6 +189,60 @@ func cleanText(raw string) string {
 		return string(runes[:384]) + "…"
 	}
 	return string(runes)
+}
+
+// recordReadiness takes a mutable copy of the lease that belongs to the
+// instance, applies change, and stores it back in place. The lease record is
+// the durable carrier for readiness evidence because it survives receipt
+// eviction and a supervisor restart.
+func (snap *Snapshot) recordReadiness(instance Instance, change func(*ReadinessEvidence)) error {
+	if instance.Lease == 0 {
+		return errors.New("readiness evidence requires a listener lease")
+	}
+	index := slices.IndexFunc(snap.Leases, func(lease Lease) bool { return lease.ID == instance.Lease })
+	if index < 0 || snap.Leases[index].Generation != instance.Generation {
+		return fmt.Errorf("listener %d is absent for generation %d", instance.Lease, instance.Generation)
+	}
+	evidence := ReadinessEvidence{}
+	if current := snap.Leases[index].Evidence; current != nil {
+		evidence = *current
+	}
+	change(&evidence)
+	evidence.Cause = cleanText(evidence.Cause)
+	snap.Leases[index].Evidence = &evidence
+	return nil
+}
+
+// ObserveReady records a successful readiness probe as the latest positive
+// evidence for the generation. Once a revocation is recorded the pair around
+// that first failure is frozen, so a later successful sample cannot displace
+// the evidence that diagnosis attributes to the revocation.
+func (snap *Snapshot) ObserveReady(instance Instance, probe Health) error {
+	return snap.recordReadiness(instance, func(evidence *ReadinessEvidence) {
+		if evidence.Revoked() {
+			return
+		}
+		result := probe
+		evidence.LastSuccess = &result
+	})
+}
+
+// RevokeReady persists a readiness revocation together with both its probes in
+// one mutation. The first revocation for a generation is final; a later failure
+// cannot overwrite the first negative evidence or the last success before it.
+func (snap *Snapshot) RevokeReady(instance Instance, probe Health, at time.Time, cause string) (bool, error) {
+	revoked := false
+	err := snap.recordReadiness(instance, func(evidence *ReadinessEvidence) {
+		if evidence.Revoked() {
+			return
+		}
+		result := probe
+		evidence.FirstFailure = &result
+		evidence.RevokedAt = Time(at)
+		evidence.Cause = cause
+		revoked = true
+	})
+	return revoked, err
 }
 
 func (snap *Snapshot) AddLease(lease Lease) {
@@ -332,6 +404,9 @@ func (snap Snapshot) validateLeases() error {
 			return fmt.Errorf("invalid listener record %d", lease.ID)
 		}
 		last = lease.ID
+		if err := validateReadinessEvidence(lease); err != nil {
+			return fmt.Errorf("listener record %d: %w", lease.ID, err)
+		}
 		if lease.RetiredAt != nil {
 			continue
 		}
@@ -342,6 +417,39 @@ func (snap Snapshot) validateLeases() error {
 		instance := snap.Instances[lease.Service]
 		if instance.Lease != lease.ID || instance.Generation != lease.Generation || !instance.Phase.Active() {
 			return fmt.Errorf("live listener %d lacks its active instance", lease.ID)
+		}
+	}
+	return nil
+}
+
+func validateReadinessEvidence(lease Lease) error {
+	evidence := lease.Evidence
+	if evidence == nil {
+		return nil
+	}
+	if evidence.LastSuccess == nil && evidence.FirstFailure == nil && evidence.RevokedAt == nil {
+		return errors.New("empty readiness evidence")
+	}
+	for _, probe := range []*Health{evidence.LastSuccess, evidence.FirstFailure} {
+		if probe == nil {
+			continue
+		}
+		if probe.At.IsZero() || probe.Code == "" || probe.LatencyNS < 0 {
+			return errors.New("invalid readiness probe evidence")
+		}
+	}
+	if evidence.LastSuccess != nil && evidence.LastSuccess.Code != "ready" {
+		return errors.New("last successful probe does not report ready")
+	}
+	if evidence.FirstFailure != nil && evidence.FirstFailure.Code == "ready" {
+		return errors.New("readiness revocation names a positive probe")
+	}
+	if evidence.RevokedAt != nil {
+		if evidence.FirstFailure == nil || evidence.LastSuccess == nil {
+			return errors.New("readiness revocation lacks both probes")
+		}
+		if evidence.RevokedAt.Before(evidence.LastSuccess.At) || evidence.RevokedAt.Before(evidence.FirstFailure.At) {
+			return errors.New("readiness revocation predates its evidence")
 		}
 	}
 	return nil
@@ -370,6 +478,11 @@ func (snap Snapshot) validateInstances() error {
 			}
 			if instance.Phase == Ready && (instance.ReadyAt == nil || instance.Health == nil || instance.Health.Code != "ready") {
 				return fmt.Errorf("ready instance %s lacks current positive evidence", name)
+			}
+			if instance.Phase == Starting && hasLease {
+				if evidence := lease.Evidence; evidence != nil && evidence.Revoked() {
+					return fmt.Errorf("revoked generation %s is still starting", name)
+				}
 			}
 		case Backoff, Halted, Exited:
 			if instance.FinishedAt == nil || (hasLease && lease.RetiredAt == nil) {

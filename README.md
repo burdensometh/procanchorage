@@ -37,6 +37,8 @@ On clean shutdown, the supervisor reaps its children and writes terminal receipt
 
 The v1 document is `DIR/state.v1.json`. It is written with an exclusive directory writer lock, temporary file synchronization, atomic rename and directory synchronization. `read-state` parses and validates the actual file, and `export-manifest` emits its normalized launch declaration. `events` exposes an ordered, bounded history and signals when a cursor predates retained receipts. The listener query can include retired leases. Use `inspect --service NAME --generation N` to correlate a retained generation with its receipts and listener, or add `--offline` to read the v1 file directly. `watch --service NAME --after SEQ` follows persisted receipts and emits a retention-gap record when the cursor is too old. The volatile child log buffer retains recent output and offsets independently for each active generation.
 
+Each listener lease also carries the generation's readiness evidence: the last probe that reported ready and the first probe that revoked ready. A revocation writes its state and both probes in the same snapshot as its receipt, so `inspect` can return the pair after the receipts that recorded them have been evicted, and no later generation can fill that evidence. `inspect` reports the same attributable pair from the running supervisor and from `--offline`, and the pair survives reopening the state directory.
+
 ## Native verification
 
     go test ./...

@@ -8,19 +8,20 @@ import (
 )
 
 type GenerationView struct {
-	Service           string    `json:"service"`
-	Generation        uint64    `json:"generation"`
-	Current           bool      `json:"current"`
-	Declared          bool      `json:"declared"`
-	Desired           bool      `json:"desired"`
-	Revision          uint64    `json:"active_revision"`
-	Dependencies      []string  `json:"after,omitempty"`
-	Instance          *Instance `json:"instance,omitempty"`
-	Listener          *Lease    `json:"listener,omitempty"`
-	Receipts          []Receipt `json:"receipts"`
-	FirstRetained     uint64    `json:"first_retained"`
-	Latest            uint64    `json:"latest"`
-	HistoryIncomplete bool      `json:"history_incomplete"`
+	Service           string             `json:"service"`
+	Generation        uint64             `json:"generation"`
+	Current           bool               `json:"current"`
+	Declared          bool               `json:"declared"`
+	Desired           bool               `json:"desired"`
+	Revision          uint64             `json:"active_revision"`
+	Dependencies      []string           `json:"after,omitempty"`
+	Instance          *Instance          `json:"instance,omitempty"`
+	Listener          *Lease             `json:"listener,omitempty"`
+	Readiness         *ReadinessEvidence `json:"readiness,omitempty"`
+	Receipts          []Receipt          `json:"receipts"`
+	FirstRetained     uint64             `json:"first_retained"`
+	Latest            uint64             `json:"latest"`
+	HistoryIncomplete bool               `json:"history_incomplete"`
 }
 
 func (snap Snapshot) Generation(service string, generation uint64) (GenerationView, bool) {
@@ -66,12 +67,14 @@ func (snap Snapshot) Generation(service string, generation uint64) (GenerationVi
 		lease, exists := snap.Lease(result.Instance.Lease)
 		if exists {
 			result.Listener = &lease
+			result.Readiness = lease.Evidence
 		}
 	} else {
 		for i := len(snap.Leases) - 1; i >= 0; i-- {
 			lease := snap.Leases[i]
 			if lease.Service == service && lease.Generation == result.Generation {
 				result.Listener = &lease
+				result.Readiness = lease.Evidence
 				break
 			}
 		}
@@ -102,8 +105,9 @@ func (snap Snapshot) latestKnownGeneration(service string) uint64 {
 
 // Inspect a single retained view without changing retention or probing history.
 type Inspection struct {
-	ReadAt time.Time      `json:"read_at"`
-	View   GenerationView `json:"generation_view"`
+	ReadAt    time.Time          `json:"read_at"`
+	View      GenerationView     `json:"generation_view"`
+	Readiness *ReadinessEvidence `json:"readiness,omitempty"`
 }
 
 func Inspect(snapshot Snapshot, service string, generation uint64, at time.Time) (Inspection, bool) {
@@ -111,5 +115,5 @@ func Inspect(snapshot Snapshot, service string, generation uint64, at time.Time)
 		return Inspection{}, false
 	}
 	view, exists := snapshot.Generation(service, generation)
-	return Inspection{ReadAt: at.UTC(), View: view}, exists
+	return Inspection{ReadAt: at.UTC(), View: view, Readiness: view.Readiness}, exists
 }

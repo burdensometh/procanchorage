@@ -13,11 +13,16 @@ import (
 	"time"
 
 	"procanchorage/graph"
+	"procanchorage/graph/jsondoc"
 	"procanchorage/lifecycle"
 	"procanchorage/state"
 )
 
 const apiVersion = "/v1"
+
+// maxDrainBody bounds one drain request: 256 services of 64 bytes each fit
+// with ample room for JSON structure.
+const maxDrainBody = 64 << 10
 
 type Server struct {
 	http     *http.Server
@@ -74,6 +79,7 @@ func routes(supervisor *lifecycle.Supervisor) http.Handler {
 	mux.HandleFunc("GET "+apiVersion+"/services/{service}/logs", h.logs)
 	mux.HandleFunc("POST "+apiVersion+"/services/{service}/pause", h.pause)
 	mux.HandleFunc("POST "+apiVersion+"/services/{service}/resume", h.resume)
+	mux.HandleFunc("POST "+apiVersion+"/drain", h.drain)
 	mux.HandleFunc("POST "+apiVersion+"/plan", h.plan)
 	mux.HandleFunc("POST "+apiVersion+"/apply", h.apply)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -224,6 +230,18 @@ func (h handler) operator(writer http.ResponseWriter, request *http.Request, pau
 	} else {
 		result, err = h.supervisor.Resume(request.Context(), name)
 	}
+	respond(writer, result, err)
+}
+
+func (h handler) drain(writer http.ResponseWriter, request *http.Request) {
+	body := http.MaxBytesReader(writer, request.Body, maxDrainBody+1)
+	defer body.Close()
+	var input lifecycle.DrainRequest
+	if err := jsondoc.Decode(body, maxDrainBody, &input); err != nil {
+		respond(writer, nil, invalid(err.Error()))
+		return
+	}
+	result, err := h.supervisor.Drain(request.Context(), input.Services)
 	respond(writer, result, err)
 }
 

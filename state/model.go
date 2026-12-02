@@ -96,12 +96,46 @@ type Receipt struct {
 	RetryAt    *time.Time `json:"retry_at,omitempty"`
 }
 
+// ProtectedService records one in-scope dependency that a drain intent keeps
+// running, together with the reason accepted when the intent was committed.
+type ProtectedService struct {
+	Service string `json:"service"`
+	Reason  string `json:"reason"`
+}
+
+// DrainIntent is the persisted form of one operator drain: the explicitly
+// listed scope and the protection outcome computed at acceptance. It is
+// committed and replaced as a whole, and survives supervisor restarts.
+type DrainIntent struct {
+	At        time.Time          `json:"at"`
+	Revision  uint64             `json:"revision"`
+	Scope     []string           `json:"scope"`
+	Protected []ProtectedService `json:"protected,omitempty"`
+}
+
+// InScope reports whether the service belongs to the drain scope.
+func (intent *DrainIntent) InScope(service string) bool {
+	_, found := slices.BinarySearch(intent.Scope, service)
+	return found
+}
+
+// Protection returns the recorded reason keeping the service running.
+func (intent *DrainIntent) Protection(service string) (string, bool) {
+	for _, held := range intent.Protected {
+		if held.Service == service {
+			return held.Reason, true
+		}
+	}
+	return "", false
+}
+
 type Snapshot struct {
 	Version        int                 `json:"version"`
 	Manifest       *graph.Manifest     `json:"launch_manifest,omitempty"`
 	ManifestDigest string              `json:"manifest_sha256,omitempty"`
 	Supervisor     *Identity           `json:"supervisor,omitempty"`
 	Paused         map[string]bool     `json:"paused"`
+	Drain          *DrainIntent        `json:"drain,omitempty"`
 	Instances      map[string]Instance `json:"instances"`
 	Leases         []Lease             `json:"listeners"`
 	Receipts       []Receipt           `json:"receipts"`
@@ -137,6 +171,55 @@ func (snap *Snapshot) SetManifest(manifest graph.Manifest) {
 			delete(snap.Paused, name)
 		}
 	}
+	if snap.Drain != nil {
+		var scope []string
+		for _, name := range snap.Drain.Scope {
+			if _, present := manifest.Services[name]; present {
+				scope = append(scope, name)
+			}
+		}
+		if len(scope) == 0 {
+			snap.Drain = nil
+		} else {
+			var protected []ProtectedService
+			for _, held := range snap.Drain.Protected {
+				if slices.Contains(scope, held.Service) {
+					protected = append(protected, held)
+				}
+			}
+			snap.Drain = &DrainIntent{
+				At: snap.Drain.At, Revision: snap.Drain.Revision, Scope: scope, Protected: protected,
+			}
+		}
+	}
+}
+
+// DrainStopped reports whether the persisted drain intent keeps the service
+// stopped: the service is in scope and not preserved by a protection record.
+func (snap Snapshot) DrainStopped(service string) bool {
+	if snap.Drain == nil || !snap.Drain.InScope(service) {
+		return false
+	}
+	_, held := snap.Drain.Protection(service)
+	return !held
+}
+
+// LiftDrain removes one service from the persisted drain scope, clearing the
+// intent once no scoped services remain. The intent is replaced as a whole.
+func (snap *Snapshot) LiftDrain(service string) {
+	intent := snap.Drain
+	if intent == nil || !intent.InScope(service) {
+		return
+	}
+	scope := slices.DeleteFunc(slices.Clone(intent.Scope), func(name string) bool { return name == service })
+	if len(scope) == 0 {
+		snap.Drain = nil
+		return
+	}
+	protected := slices.DeleteFunc(slices.Clone(intent.Protected), func(held ProtectedService) bool {
+		return held.Service == service
+	})
+	snap.Drain = &DrainIntent{At: intent.At, Revision: intent.Revision, Scope: scope, Protected: protected}
 }
 
 func (snap *Snapshot) Append(event Receipt) {
@@ -309,7 +392,11 @@ func (snap Snapshot) Validate() error {
 				return fmt.Errorf("invalid pause record for %s", name)
 			}
 		}
-	} else if snap.ManifestDigest != "" || len(snap.Paused) != 0 || len(snap.Instances) != 0 || len(snap.Leases) != 0 {
+		if err := snap.validateDrain(); err != nil {
+			return err
+		}
+	} else if snap.ManifestDigest != "" || len(snap.Paused) != 0 || len(snap.Instances) != 0 ||
+		len(snap.Leases) != 0 || snap.Drain != nil {
 		return errors.New("state data exists without a v1 launch manifest")
 	}
 	if err := snap.validateLeases(); err != nil {
@@ -319,6 +406,36 @@ func (snap Snapshot) Validate() error {
 		return err
 	}
 	return snap.validateReceipts()
+}
+
+func (snap Snapshot) validateDrain() error {
+	intent := snap.Drain
+	if intent == nil {
+		return nil
+	}
+	if intent.At.IsZero() || intent.Revision == 0 || intent.Revision > snap.Manifest.Revision {
+		return errors.New("invalid drain intent metadata")
+	}
+	if len(intent.Scope) == 0 || len(intent.Scope) > graph.MaxServices {
+		return errors.New("drain intent requires a nonempty bounded scope")
+	}
+	for i, name := range intent.Scope {
+		if !graph.ValidName(name) || (i > 0 && intent.Scope[i-1] >= name) {
+			return fmt.Errorf("invalid drain scope entry %q", name)
+		}
+		if _, present := snap.Manifest.Services[name]; !present {
+			return fmt.Errorf("drain scope service %s is absent from the v1 launch manifest", name)
+		}
+	}
+	for i, held := range intent.Protected {
+		if held.Reason == "" || (i > 0 && intent.Protected[i-1].Service >= held.Service) {
+			return fmt.Errorf("invalid drain protection record for %s", held.Service)
+		}
+		if !intent.InScope(held.Service) {
+			return fmt.Errorf("drain protection for %s is outside the scope", held.Service)
+		}
+	}
+	return nil
 }
 
 func (snap Snapshot) validateLeases() error {

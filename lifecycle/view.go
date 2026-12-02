@@ -9,15 +9,16 @@ import (
 )
 
 type View struct {
-	At          time.Time       `json:"at"`
-	Version     int             `json:"version"`
-	Revision    uint64          `json:"revision"`
-	Supervisor  *state.Identity `json:"supervisor,omitempty"`
-	Order       []string        `json:"order"`
-	Services    []ServiceView   `json:"services"`
-	Stats       Stats           `json:"stats"`
-	LastReceipt uint64          `json:"last_receipt"`
-	Stopping    bool            `json:"stopping"`
+	At          time.Time          `json:"at"`
+	Version     int                `json:"version"`
+	Revision    uint64             `json:"revision"`
+	Supervisor  *state.Identity    `json:"supervisor,omitempty"`
+	Order       []string           `json:"order"`
+	Services    []ServiceView      `json:"services"`
+	Drain       *state.DrainIntent `json:"drain,omitempty"`
+	Stats       Stats              `json:"stats"`
+	LastReceipt uint64             `json:"last_receipt"`
+	Stopping    bool               `json:"stopping"`
 }
 
 type ServiceView struct {
@@ -44,8 +45,8 @@ func (engine *engine) view() View {
 	snap := engine.current
 	view := View{
 		At: engine.now().UTC(), Version: state.Version, Supervisor: snap.Supervisor,
-		Services: make([]ServiceView, 0), Stats: engine.stats, LastReceipt: snap.LastSequence,
-		Stopping: engine.stopping,
+		Services: make([]ServiceView, 0), Drain: snap.Drain, Stats: engine.stats,
+		LastReceipt: snap.LastSequence, Stopping: engine.stopping,
 	}
 	if engine.topology == nil {
 		return view
@@ -80,6 +81,8 @@ func (engine *engine) serviceView(name string) ServiceView {
 		view.Phase, view.Cause = "recovering", "awaiting termination of previous owned identity"
 	case spec.Disabled:
 		view.Phase, view.Cause = "disabled", "disabled by manifest"
+	case engine.current.DrainStopped(name):
+		view.Phase, view.Cause = "drained", "stopped by operator drain"
 	case !view.Desired:
 		view.Phase, view.Cause = "paused", "paused by operator"
 	case len(view.BlockedBy) > 0 && (!hasInstance || instance.Phase == state.Exited):

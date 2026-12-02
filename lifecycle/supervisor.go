@@ -393,7 +393,8 @@ func (engine *engine) pause(name string, paused bool) (OperatorResult, error) {
 	current := next.Paused[name]
 	instance, known := next.Instances[name]
 	reset := !paused && known && (instance.Phase == state.Halted || instance.Phase == state.Backoff)
-	if current == paused && !reset {
+	lift := !paused && next.DrainStopped(name)
+	if current == paused && !reset && !lift {
 		return result, nil
 	}
 	event := "operator-resumed"
@@ -402,6 +403,9 @@ func (engine *engine) pause(name string, paused bool) (OperatorResult, error) {
 		event = "operator-paused"
 	} else {
 		delete(next.Paused, name)
+		if lift {
+			next.LiftDrain(name)
+		}
 		if reset {
 			engine.makeEligible(&next, instance)
 		}
@@ -432,7 +436,7 @@ func (engine *engine) makeEligible(snapshot *state.Snapshot, instance state.Inst
 
 func (engine *engine) desired(name string) bool {
 	service, found := engine.topology.Service(name)
-	return found && !service.Disabled && !engine.current.Paused[name]
+	return found && !service.Disabled && !engine.current.Paused[name] && !engine.current.DrainStopped(name)
 }
 
 func (engine *engine) isReady(name string) bool {

@@ -44,6 +44,7 @@ Change a running supervisor:
   apply             accept a new manifest revision
   pause             stop one service and its consumers
   resume            allow a service to start when dependencies become ready
+  drain             stop a listed set of services, preserving shared dependencies
 
 Read a stopped or running state directory:
   read-state        decode and verify the on-disk v1 document
@@ -104,6 +105,8 @@ func (app application) run(ctx context.Context, args []string) error {
 		return app.modifyManifest(ctx, name, args)
 	case "pause", "resume":
 		return app.changeService(ctx, name, args)
+	case "drain":
+		return app.drainServices(ctx, args)
 	default:
 		return fmt.Errorf("%w: unknown command %q. See --help", errUsage, name)
 	}

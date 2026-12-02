@@ -160,6 +160,10 @@ func (client *Client) Resume(ctx context.Context, service string) (lifecycle.Ope
 	return perform[lifecycle.OperatorResult](ctx, client, http.MethodPost, "/services/"+service+"/resume", nil, nil)
 }
 
+func (client *Client) Drain(ctx context.Context, services []string) (lifecycle.DrainResult, error) {
+	return perform[lifecycle.DrainResult](ctx, client, http.MethodPost, "/drain", nil, lifecycle.DrainRequest{Services: services})
+}
+
 func (client *Client) Plan(ctx context.Context, manifest graph.Manifest) (graph.Plan, error) {
 	return perform[graph.Plan](ctx, client, http.MethodPost, "/plan", nil, manifest)
 }

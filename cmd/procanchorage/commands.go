@@ -177,19 +177,36 @@ func (items *serviceSet) Set(raw string) error {
 	return nil
 }
 
+func (app application) drainServices(ctx context.Context, args []string) error {
+	flags := app.flags("drain", "Stop an explicitly listed set of services. Dependencies still serving active consumers outside the set are preserved.")
+	opts := bindConnection(flags)
+	var services serviceSet
+	flags.Var(&services, "service", "service name, repeat or comma-separate for more")
+	if err := parseFlags(flags, args); err != nil {
+		return ignoreHelp(err)
+	}
+	if len(services) == 0 {
+		return fmt.Errorf("%w: at least one --service is required", errUsage)
+	}
+	data, err := withClient(ctx, opts, func(ctx context.Context, client *local.Client) (lifecycle.DrainResult, error) {
+		return client.Drain(ctx, services)
+	})
+	return output(app, data, err)
+}
+
 func (app application) await(ctx context.Context, args []string) error {
 	flags := app.flags("wait", "Poll the local supervisor and print the first view satisfying the conditions.")
 	opts := bindConnection(flags)
 	var services serviceSet
 	flags.Var(&services, "service", "service name, repeat or comma-separate for more")
-	phase := flags.String("phase", "ready", "ready, stopped, paused, disabled, blocked, halted or backoff")
+	phase := flags.String("phase", "ready", "ready, stopped, paused, drained, disabled, blocked, halted or backoff")
 	minimum := flags.Uint64("revision", 0, "minimum accepted manifest revision")
 	every := flags.Duration("interval", 40*time.Millisecond, "poll interval")
 	if err := parseFlags(flags, args); err != nil {
 		return ignoreHelp(err)
 	}
 	switch *phase {
-	case "ready", "stopped", "paused", "disabled", "blocked", "halted", "backoff":
+	case "ready", "stopped", "paused", "drained", "disabled", "blocked", "halted", "backoff":
 	default:
 		return fmt.Errorf("%w: invalid wait phase %q", errUsage, *phase)
 	}

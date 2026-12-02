@@ -35,7 +35,7 @@ func (snap Snapshot) Generation(service string, generation uint64) (GenerationVi
 		result.Revision = snap.Manifest.Revision
 		if declared, present := snap.Manifest.Services[service]; present {
 			result.Declared = true
-			result.Desired = !declared.Disabled && !snap.Paused[service]
+			result.Desired = !declared.Disabled && !snap.Paused[service] && !snap.DrainStopped(service)
 			result.Dependencies = slices.Clone(declared.After)
 		}
 	}

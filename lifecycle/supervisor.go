@@ -378,6 +378,18 @@ func (engine *engine) apply(input graph.Manifest) (graph.Plan, error) {
 		return graph.Plan{}, err
 	}
 	engine.topology = topology
+	// A revision that only removes dependency edges does not invalidate a
+	// running child's process, PID or listener lease. Retarget the live
+	// child's held spec to the new declaration so cascade checks and stop
+	// drain ordering follow the new graph; the persisted instance keeps the
+	// revision and identity of the generation that launched it.
+	for _, name := range plan.Retain {
+		if live := engine.active[name]; live != nil {
+			if spec, ok := topology.Service(name); ok {
+				live.spec = spec
+			}
+		}
+	}
 	for _, name := range plan.Stop {
 		engine.wantStop(name, stopIntent{cause: "manifest-changed"})
 	}

@@ -196,7 +196,37 @@ type Plan struct {
 	Remove  []string `json:"remove"`
 	Add     []string `json:"add"`
 	Changed []string `json:"changed"`
+	// Retain lists services whose declaration changed only by removing one or
+	// more dependency edges. Their running processes, PIDs and listener leases
+	// stay valid and are retargeted to the new topology instead of restarted.
+	Retain  []string `json:"retain,omitempty"`
 	Release []string `json:"release"`
+}
+
+// EdgeRemovalOnly reports whether before and after are identical except for
+// the After list, and every remaining dependency was already declared before
+// (the edge set only shrank). Adding or reassigning an edge is a real
+// declaration change and follows the ordinary restart convergence.
+func EdgeRemovalOnly(before, after Service) bool {
+	strippedBefore, strippedAfter := before, after
+	strippedBefore.After = nil
+	strippedAfter.After = nil
+	if !reflect.DeepEqual(strippedBefore, strippedAfter) {
+		return false
+	}
+	if len(after.After) >= len(before.After) {
+		return false
+	}
+	oldDependencies := make(map[string]bool, len(before.After))
+	for _, dependency := range before.After {
+		oldDependencies[dependency] = true
+	}
+	for _, dependency := range after.After {
+		if !oldDependencies[dependency] {
+			return false
+		}
+	}
+	return true
 }
 
 func Compare(old, next *Topology) (Plan, error) {
@@ -222,6 +252,8 @@ func Compare(old, next *Topology) (Plan, error) {
 		switch {
 		case !found:
 			plan.Remove = append(plan.Remove, name)
+		case EdgeRemovalOnly(before, after):
+			plan.Retain = append(plan.Retain, name)
 		case !reflect.DeepEqual(before, after):
 			plan.Changed = append(plan.Changed, name)
 		}
@@ -231,6 +263,8 @@ func Compare(old, next *Topology) (Plan, error) {
 			plan.Add = append(plan.Add, name)
 		}
 	}
+	// Edge-only removals do not seed the restart closure: the retained
+	// processes stay alive and the new edge set governs their dependencies.
 	affected := old.DependentsClosure(append(slices.Clone(plan.Remove), plan.Changed...))
 	for _, name := range old.ReverseOrder() {
 		if affected[name] {
@@ -241,8 +275,12 @@ func Compare(old, next *Topology) (Plan, error) {
 	for _, name := range plan.Add {
 		added[name] = true
 	}
+	retained := make(map[string]bool, len(plan.Retain))
+	for _, name := range plan.Retain {
+		retained[name] = true
+	}
 	for _, name := range next.order {
-		if affected[name] || added[name] {
+		if affected[name] || added[name] || retained[name] {
 			plan.Release = append(plan.Release, name)
 		}
 	}

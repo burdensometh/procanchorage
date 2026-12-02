@@ -73,8 +73,10 @@ func (engine *engine) serviceView(name string) ServiceView {
 		if intent, present := engine.intents[name]; present {
 			view.Phase, view.Cause = string(state.Stopping), intent.cause
 		}
-		if instance.Phase == state.Ready && engine.isReady(name) {
-			view.Endpoint = engine.active[name].binding.Address
+		if instance.Phase == state.Ready || instance.Phase == state.Degraded {
+			if engine.isReady(name) {
+				view.Endpoint = engine.active[name].binding.Address
+			}
 		}
 	case engine.isRecovering(name):
 		view.Phase, view.Cause = "recovering", "awaiting termination of previous owned identity"

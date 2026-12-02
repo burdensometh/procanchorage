@@ -33,6 +33,9 @@ func (engine *engine) step(ctx context.Context) error {
 	if err := engine.harvest(); err != nil {
 		return err
 	}
+	if err := engine.expireGrace(ctx); err != nil {
+		return err
+	}
 	if err := engine.probeDue(ctx); err != nil {
 		return err
 	}
@@ -288,7 +291,20 @@ func (engine *engine) probeChild(ctx context.Context, live *child, record state.
 	case result.Code == health.Ready && record.Phase == state.Starting:
 		record.ReadyAt, record.Phase = state.Time(at), state.Ready
 		kind = "child-ready"
-	case result.Code != health.Ready && record.Phase == state.Ready:
+	case result.Code == health.Ready:
+		// A successful probe ends any open tolerance window without
+		// restarting the process or disturbing its consumers.
+		if live.healthGrace != nil {
+			live.healthGrace = nil
+			record.Phase, record.Cause = state.Ready, ""
+			kind = "health-restored"
+		}
+	case record.Phase == state.Starting:
+		// Startup failures keep the instance in its starting phase until the
+		// startup deadline; tolerance windows only apply once ready.
+	case engine.readyFailureDecision(live, &record, at) == graceTolerated:
+		kind = "health-degraded"
+	default:
 		engine.wantStop(record.Service, stopIntent{cause: "health-lost: " + result.Code, failure: true})
 		record.Phase = state.Stopping
 		record.Cause = engine.intents[record.Service].cause
@@ -297,6 +313,72 @@ func (engine *engine) probeChild(ctx context.Context, live *child, record state.
 	next := engine.current.Clone()
 	next.Record(kind, at, record)
 	return engine.save(next)
+}
+
+// graceDecision describes how a non-ready sample on a ready instance is handled.
+type graceDecision int
+
+const (
+	graceTolerated graceDecision = iota
+	graceRevoked
+)
+
+// readyFailureDecision applies a configured readiness tolerance window to a
+// non-ready sample from an already ready instance.
+func (engine *engine) readyFailureDecision(live *child, record *state.Instance, at time.Time) graceDecision {
+	if record.Phase != state.Ready && record.Phase != state.Degraded {
+		return graceRevoked
+	}
+	window := live.spec.Probe.ToleranceMS
+	if window == 0 || !health.Tolerable(record.Health.Code) {
+		live.healthGrace = nil
+		return graceRevoked
+	}
+	if live.healthGrace == nil {
+		live.healthGrace = &graceWindow{
+			Since:    at.UTC(),
+			Deadline: at.Add(graph.Milliseconds(window)),
+			Code:     record.Health.Code,
+		}
+		record.Cause = "health-tolerating: " + record.Health.Code
+	} else if !at.Before(live.healthGrace.Deadline) {
+		// Persistent failure reached the window end: revoke readiness and
+		// follow the normal stop flow. The restart clock is derived from the
+		// real process exit in finish, not from this deadline.
+		live.healthGrace = nil
+		return graceRevoked
+	}
+	record.Phase = state.Degraded
+	return graceTolerated
+}
+
+// expireGrace ends tolerance windows whose deadline has been reached without a
+// successful sample, including when a probe was still in flight at the end tick.
+func (engine *engine) expireGrace(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	for _, name := range engine.topology.Order() {
+		live := engine.active[name]
+		if live == nil || live.healthGrace == nil || engine.intendsStop(name) {
+			continue
+		}
+		at := engine.now()
+		if at.Before(live.healthGrace.Deadline) {
+			continue
+		}
+		code := live.healthGrace.Code
+		live.healthGrace = nil
+		next := engine.current.Clone()
+		record := next.Instances[name]
+		engine.wantStop(name, stopIntent{cause: "health-lost: " + code, failure: true})
+		record.Phase, record.Cause = state.Stopping, engine.intents[name].cause
+		next.Record("health-revoked", at, record)
+		if err := engine.save(next); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (engine *engine) cascade() {

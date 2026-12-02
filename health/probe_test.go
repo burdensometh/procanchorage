@@ -40,3 +40,15 @@ func TestLoopbackProbeDistinguishesResponseAndIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestTolerableOnlyCoversHTTPInterruption(t *testing.T) {
+	for code, want := range map[string]bool{
+		Refused: true, Timeout: true, Transport: true,
+		Ready: false, Identity: false, ProcessGone: false,
+		ProcessUnknown: false, Cancelled: false,
+	} {
+		if got := Tolerable(code); got != want {
+			t.Errorf("Tolerable(%q) = %t, want %t", code, got, want)
+		}
+	}
+}

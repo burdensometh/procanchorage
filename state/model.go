@@ -24,6 +24,7 @@ type Phase string
 const (
 	Starting Phase = "starting"
 	Ready    Phase = "ready"
+	Degraded Phase = "degraded"
 	Stopping Phase = "stopping"
 	Backoff  Phase = "backoff"
 	Halted   Phase = "halted"
@@ -31,7 +32,7 @@ const (
 )
 
 func (phase Phase) Active() bool {
-	return phase == Starting || phase == Ready || phase == Stopping
+	return phase == Starting || phase == Ready || phase == Degraded || phase == Stopping
 }
 
 type Identity struct {
@@ -364,12 +365,15 @@ func (snap Snapshot) validateInstances() error {
 			return fmt.Errorf("invalid process identity for %s", name)
 		}
 		switch instance.Phase {
-		case Starting, Ready, Stopping:
+		case Starting, Ready, Degraded, Stopping:
 			if instance.Identity == nil || !hasLease || lease.RetiredAt != nil || instance.FinishedAt != nil {
 				return fmt.Errorf("active instance %s lacks ownership or has already finished", name)
 			}
 			if instance.Phase == Ready && (instance.ReadyAt == nil || instance.Health == nil || instance.Health.Code != "ready") {
 				return fmt.Errorf("ready instance %s lacks current positive evidence", name)
+			}
+			if instance.Phase == Degraded && (instance.ReadyAt == nil || instance.Health == nil || instance.Health.Code == "ready") {
+				return fmt.Errorf("degraded instance %s lacks current failure evidence", name)
 			}
 		case Backoff, Halted, Exited:
 			if instance.FinishedAt == nil || (hasLease && lease.RetiredAt == nil) {

@@ -61,6 +61,17 @@ type child struct {
 	schedule health.Schedule
 	deadline time.Time
 	killed   bool
+	// healthGrace is non-nil while a ready process is living inside its
+	// configured probe tolerance window. It records the first failed sample.
+	healthGrace *graceWindow
+}
+
+// graceWindow measures a readiness interruption from the first failed probe
+// sample. A successful sample clears it; reaching its end stops the process.
+type graceWindow struct {
+	Since    time.Time
+	Deadline time.Time
+	Code     string
 }
 
 type stopIntent struct {
@@ -437,7 +448,11 @@ func (engine *engine) desired(name string) bool {
 
 func (engine *engine) isReady(name string) bool {
 	active := engine.active[name]
-	if active == nil || engine.intendsStop(name) || engine.current.Instances[name].Phase != state.Ready {
+	if active == nil || engine.intendsStop(name) {
+		return false
+	}
+	phase := engine.current.Instances[name].Phase
+	if phase != state.Ready && phase != state.Degraded {
 		return false
 	}
 	_, exited := active.process.CurrentExit()

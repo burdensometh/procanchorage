@@ -46,10 +46,11 @@ type Service struct {
 }
 
 type Probe struct {
-	Path      string `json:"path"`
-	EveryMS   int    `json:"every_ms"`
-	TimeoutMS int    `json:"timeout_ms"`
-	StartupMS int    `json:"startup_ms"`
+	Path        string `json:"path"`
+	EveryMS     int    `json:"every_ms"`
+	TimeoutMS   int    `json:"timeout_ms"`
+	StartupMS   int    `json:"startup_ms"`
+	ToleranceMS int    `json:"tolerance_ms,omitempty"`
 }
 
 type Restart struct {
@@ -190,6 +191,9 @@ func normalizeProbe(probe *Probe) error {
 	}
 	if probe.TimeoutMS > probe.StartupMS {
 		return errors.New("probe timeout exceeds the startup window")
+	}
+	if probe.ToleranceMS < 0 || (probe.ToleranceMS != 0 && (probe.ToleranceMS < 10 || probe.ToleranceMS > 60000)) {
+		return errors.New("probe.tolerance_ms must be zero or in [10, 60000] milliseconds")
 	}
 	return nil
 }

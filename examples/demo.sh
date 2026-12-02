@@ -29,8 +29,10 @@ manifest = {
     "version": 1, "revision": 1,
     "services": {
         "origin": {
-            "command": [worker, "--exit-file", root + "/exit"],
+            "command": [worker, "--exit-file", root + "/exit",
+                        "--health-file", root + "/origin.health"],
             "restart": {"base_ms": 550, "maximum_ms": 900},
+            "probe": {"tolerance_ms": 1200},
         },
         "client": {"command": [worker], "after": ["origin"]},
     },
@@ -45,6 +47,25 @@ ctl() {
 "$app" serve --state "$root/state" --manifest "$root/manifest.json" &
 supervisor=$!
 ctl wait --timeout 8s > "$root/first.json"
+# A short refusal inside the tolerance window degrades origin without
+# replacing its process or disturbing its consumer; recovery restores ready.
+origin_pid=$(python3 -c 'import json,sys; print([s["instance"]["identity"]["pid"] for s in json.load(open(sys.argv[1]))["services"] if s["name"]=="origin"][0])' "$root/first.json")
+printf refuse > "$root/origin.health"
+ctl wait --service origin --phase degraded --timeout 8s > "$root/degraded.json"
+rm -f "$root/origin.health"
+ctl wait --service origin --phase ready --timeout 8s > "$root/recovered.json"
+python3 - "$root" "$origin_pid" <<'PY'
+import json, pathlib, sys
+root, pid = pathlib.Path(sys.argv[1]), sys.argv[2]
+recovered = json.loads((root / "recovered.json").read_bytes())
+origin = next(s for s in recovered["services"] if s["name"] == "origin")
+client = next(s for s in recovered["services"] if s["name"] == "client")
+assert str(origin["instance"]["identity"]["pid"]) == pid, "tolerance replaced the process"
+assert origin["phase"] == client["phase"] == "ready", "consumer did not stay ready"
+degraded = json.loads((root / "degraded.json").read_bytes())
+assert next(s for s in degraded["services"] if s["name"] == "origin")["endpoint"]
+print("tolerance window preserved pid", pid, "through a short health interruption")
+PY
 touch "$root/exit"
 ctl wait --service origin --phase backoff --timeout 8s > "$root/backoff.json"
 ctl wait --timeout 8s > "$root/second.json"

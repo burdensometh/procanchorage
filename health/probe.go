@@ -110,6 +110,19 @@ func classifyTransport(err error) state.Health {
 	return state.Health{Code: Transport, Detail: "could not contact the managed loopback service"}
 }
 
+// Tolerable reports whether a non-ready probe result describes an HTTP-level
+// interruption that a configured readiness tolerance window may absorb.
+// Kernel-confirmed process loss, identity mismatches and cancelled probes are
+// never tolerable: they revoke readiness immediately.
+func Tolerable(code string) bool {
+	switch code {
+	case Refused, Timeout, Transport:
+		return true
+	default:
+		return false
+	}
+}
+
 func VerifyProcess(inspector runtime.Inspector, id state.Identity, at time.Time) *state.Health {
 	matches, err := inspector.Matches(id)
 	if err != nil {

@@ -182,14 +182,14 @@ func (app application) await(ctx context.Context, args []string) error {
 	opts := bindConnection(flags)
 	var services serviceSet
 	flags.Var(&services, "service", "service name, repeat or comma-separate for more")
-	phase := flags.String("phase", "ready", "ready, stopped, paused, disabled, blocked, halted or backoff")
+	phase := flags.String("phase", "ready", "ready, degraded, stopped, paused, disabled, blocked, halted or backoff")
 	minimum := flags.Uint64("revision", 0, "minimum accepted manifest revision")
 	every := flags.Duration("interval", 40*time.Millisecond, "poll interval")
 	if err := parseFlags(flags, args); err != nil {
 		return ignoreHelp(err)
 	}
 	switch *phase {
-	case "ready", "stopped", "paused", "disabled", "blocked", "halted", "backoff":
+	case "ready", "degraded", "stopped", "paused", "disabled", "blocked", "halted", "backoff":
 	default:
 		return fmt.Errorf("%w: invalid wait phase %q", errUsage, *phase)
 	}

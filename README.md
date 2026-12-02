@@ -29,6 +29,30 @@ The supervisor hands the child a listening TCP socket at FD 3 and a start gate a
 
 Use binaries and configurations you trust. The service is a direct child in the supervisor's PID namespace. Application-defined descendants and external services have separate lifecycles.
 
+## Domain-aware version 2 manifests
+
+The `procanchorage2` command and the `graph2`, `state2`, `socketset2`, `runtime2`, `health2`, and `lifecycle2` packages implement an opt-in version 2 model. A service is identified by a **ref**: a domain plus a bare name, written `domain/name`. Two domains may each declare a service with the same bare name; the ref keeps them distinct.
+
+Set top-level `version` to 2, list non-default domains in `domains`, and key `services` by bare name (for the implicit `default` domain) or `domain/name`. Dependency resolution follows two rules:
+
+- a **bare** `after` entry resolves to the declaring service's own domain, so local dependencies stay short;
+- a **cross-domain** dependency must be explicit, e.g. `default/api` from inside `billing`.
+
+An undeclared dependency, unknown domain, repeated edge, or dependency cycle fails `validate`, `plan`, and `apply` before any child starts. The normalized manifest keeps same-domain dependencies bare and stores cross-domain entries with their explicit `domain/name` qualification. On the wire, refs always serialize fully qualified so a text round trip never loses the domain; the CLI still accepts bare names and binds them to `default`.
+
+Build and demo it with:
+
+    go build -o bin/procanchorage2 ./cmd/procanchorage2
+    sh examples/demo-v2.sh
+
+The version 2 supervisor writes `state.v2.json` and listens on `control.v2.sock`, exposing a `/v2` HTTP API, so it can share a state directory with a native version 1 document without colliding.
+
+### Reopening native version 1 state
+
+Reopening a directory that contains `state.v1.json` with `procanchorage2 serve` performs a one-time, crash-safe migration into `state.v2.json`. Every native service and dependency is bound to the `default` domain, preserving the bare identifiers historical receipts use, so later queries still interpret old receipts, instances, and listener leases. Sequence numbers, generations, and lease IDs are unchanged.
+
+The migration is idempotent and reentrant. Once `state.v2.json` exists it is authoritative; the v1 file is retained as an audit record and never imported again, so accepted declarations and historical receipts cannot be migrated twice. A crash that leaves only the v1 file (or a complete v2 file) reopens deterministically: the same translation is either performed once or skipped. A `migrated_from_v1` marker records the provenance on the v2 document.
+
 ## Operation and recovery
 
 `plan` previews a new revision. `apply` commits it, then reconciles asynchronously. Reapplying an identical current revision is idempotent. `pause` persists operator intent for one service and stops its downstream consumers. After `resume`, dependencies must be ready again before consumers start. Use `wait --service NAME` to wait for a particular result.
@@ -44,3 +68,11 @@ The v1 document is `DIR/state.v1.json`. It is written with an exclusive director
     sh examples/demo.sh
 
 The demo creates private temporary state and uses only its own loopback services. It demonstrates a controlled child exit, dependency recovery, pause/resume, and v1 readback.
+
+## Version 2 verification
+
+    go test ./...
+    go test -race ./graph2 ./state2 ./socketset2 ./lifecycle2
+    sh examples/demo-v2.sh
+
+The version 2 demo runs two domains with same-named services, resolves a cross-domain dependency, pauses a default-domain service and stops its billing consumer, rejects a revision with an undeclared dependency, and reopens a native v1 state directory to prove the default-domain migration and idempotent, non-duplicating receipt history.

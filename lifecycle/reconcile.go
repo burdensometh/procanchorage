@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"syscall"
 	"time"
@@ -52,7 +53,7 @@ func (engine *engine) startNext(ctx context.Context) error {
 	}
 	// V1 runs one startup through its readiness barrier at a time.
 	for _, running := range engine.active {
-		record := engine.current.Instances[running.binding.Owner.Service]
+		record := engine.current.Instances[running.primary().Owner.Service]
 		if record.Phase == state.Starting && !engine.intendsStop(record.Service) {
 			return nil
 		}
@@ -91,46 +92,82 @@ func (engine *engine) startChild(ctx context.Context, name string, at time.Time)
 		Service: name, Generation: next.LastGeneration, Revision: engine.topology.Revision(),
 		StartedAt: at.UTC(), Phase: state.Starting, Failures: previous.Failures,
 	}
+
+	endpoints := spec.ListenerEndpoints()
+	if uint64(len(endpoints))-1 > ^uint64(0)-next.LastLease {
+		return errors.New("listener counter would overflow across the listener group")
+	}
 	owner := socketset.Owner{Service: name, Generation: record.Generation, Lease: next.LastLease + 1}
-	binding, err := engine.listeners.Acquire(ctx, spec.Listen, owner)
+	requested := make([]socketset.Requested, len(endpoints))
+	for i, endpoint := range endpoints {
+		requested[i] = socketset.Requested{Name: endpoint.Name, Listen: endpoint.Listen}
+	}
+	// AcquireGroup binds every endpoint or none of them, so a partial group is
+	// never observable as active.
+	bindings, err := engine.listeners.AcquireGroup(ctx, owner, requested)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
+		engine.stats.ListenerFailures++
 		return engine.startFailed(next, record, spec, "listener", err)
 	}
-	descriptor, err := engine.listeners.Duplicate(owner)
+	descriptors, err := engine.duplicateDescriptors(bindings)
 	if err != nil {
-		_ = engine.listeners.Release(owner)
+		_ = engine.releaseAll(bindings)
+		engine.stats.ListenerFailures++
 		return engine.startFailed(next, record, spec, "duplicate-listener", err)
 	}
 
 	log := engine.logs.Allocate(name, record.Generation)
-	process, err := engine.inspector.Start(runtime.Launch{
-		Service: name, Generation: record.Generation, Address: binding.Address,
-		Spec: spec, Listener: descriptor, Log: log,
-	})
-	_ = descriptor.Close()
+	launch := runtime.Launch{
+		Service: name, Generation: record.Generation, Address: bindings[0].Address,
+		Spec: spec, Listener: descriptors[0], Listeners: descriptors, Log: log,
+		Endpoints: runtimeEndpoints(bindings),
+	}
+	process, err := engine.inspector.Start(launch)
+	for _, descriptor := range descriptors {
+		_ = descriptor.Close()
+	}
 	if err != nil {
-		_ = engine.listeners.Release(owner)
+		_ = engine.releaseAll(bindings)
 		engine.pruneLogs()
 		return engine.startFailed(next, record, spec, "start-process", err)
 	}
 	engine.stats.Spawned++
 	identity := process.Identity()
-	record.Identity, record.Lease = &identity, owner.Lease
+	record.Identity, record.Lease = &identity, bindings[0].Owner.Lease
 	record.StartedAt = engine.now().UTC()
-	next.AddLease(state.Lease{
-		ID: owner.Lease, Service: name, Generation: record.Generation,
-		Address: binding.Address, GrantedAt: at.UTC(),
-	})
+	// A named group records endpoint identity even when it has one member, so
+	// readers can still tell a grouped endpoint from the legacy single-port
+	// fact. An ungrouped service omits all of this and keeps the old shape.
+	if len(bindings) > 1 || spec.Group() != "" {
+		record.Leases = make([]uint64, len(bindings))
+		record.Endpoints = make([]state.ReceiptEndpoint, len(bindings))
+		for i, binding := range bindings {
+			record.Leases[i] = binding.Owner.Lease
+			record.Endpoints[i] = state.ReceiptEndpoint{
+				Name: binding.Endpoint, Lease: binding.Owner.Lease, Address: binding.Address, Primary: binding.Primary,
+			}
+			next.AddLease(state.Lease{
+				ID: binding.Owner.Lease, Service: name, Generation: record.Generation,
+				Address: binding.Address, GrantedAt: at.UTC(),
+				Endpoint: binding.Endpoint, Group: spec.Group(), Primary: binding.Primary,
+			})
+		}
+	} else {
+		next.AddLease(state.Lease{
+			ID: bindings[0].Owner.Lease, Service: name, Generation: record.Generation,
+			Address: bindings[0].Address, GrantedAt: at.UTC(),
+		})
+	}
 	next.Record("child-started", engine.now(), record)
 	next.PruneLeases()
 	if err := engine.save(next); err != nil {
-		return errors.Join(err, process.Abort(), engine.listeners.Release(owner))
+		return errors.Join(err, process.Abort(), engine.releaseAll(bindings))
 	}
 	live := &child{
-		process: process, binding: binding, spec: spec, schedule: health.NewSchedule(engine.now(), spec.Probe),
+		process: process, bindings: bindings, spec: spec, schedule: health.NewSchedule(engine.now(), spec.Probe),
 	}
 	engine.active[name] = live
 	engine.pruneLogs()
@@ -138,16 +175,47 @@ func (engine *engine) startChild(ctx context.Context, name string, at time.Time)
 		engine.wantStop(name, stopIntent{cause: "start-gate-failed", failure: true})
 		return process.Signal(syscall.SIGKILL)
 	}
-	if err := engine.listeners.HandOff(owner); err != nil {
-		return fmt.Errorf("hand off listener %d: %w", owner.Lease, err)
+	for _, binding := range bindings {
+		if err := engine.listeners.HandOff(binding.Owner); err != nil {
+			return fmt.Errorf("hand off listener %d: %w", binding.Owner.Lease, err)
+		}
 	}
 	return nil
+}
+
+// duplicateDescriptors reserves a distinct descriptor for every binding. It
+// returns the descriptors in binding order, or none on the first failure so
+// the caller can roll back the whole group.
+func (engine *engine) duplicateDescriptors(bindings []socketset.Binding) ([]*os.File, error) {
+	files := make([]*os.File, 0, len(bindings))
+	for _, binding := range bindings {
+		file, err := engine.listeners.Duplicate(binding.Owner)
+		if err != nil {
+			for _, held := range files {
+				_ = held.Close()
+			}
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	return files, nil
+}
+
+func runtimeEndpoints(bindings []socketset.Binding) []runtime.Endpoint {
+	out := make([]runtime.Endpoint, len(bindings))
+	for i, binding := range bindings {
+		out[i] = runtime.Endpoint{
+			Name: binding.Endpoint, Address: binding.Address,
+			FD: runtime.ListenerFDBase + i, Primary: binding.Primary,
+		}
+	}
+	return out
 }
 
 func (engine *engine) pruneLogs() {
 	active := make(map[uint64]bool, len(engine.active))
 	for _, child := range engine.active {
-		active[child.binding.Owner.Generation] = true
+		active[child.bindings[0].Owner.Generation] = true
 	}
 	engine.logs.Prune(active)
 }
@@ -175,7 +243,7 @@ func (engine *engine) finish(name string, live *child, exit runtime.Exit) error 
 	next := engine.current.Clone()
 	record := next.Instances[name]
 	at := engine.now()
-	if err := next.RetireLease(record.Lease, record.Generation, at); err != nil {
+	if err := next.RetireLeases(record.LeaseIDs(), record.Generation, at); err != nil {
 		return err
 	}
 	record.ExitCode, record.Signal = exit.Code, exit.Signal
@@ -196,7 +264,7 @@ func (engine *engine) finish(name string, live *child, exit runtime.Exit) error 
 		delete(next.Instances, name)
 	}
 	next.PruneLeases()
-	if err := engine.listeners.Release(live.binding.Owner); err != nil {
+	if err := engine.releaseAll(live.bindings); err != nil {
 		return err
 	}
 	delete(engine.active, name)
@@ -265,7 +333,7 @@ func (engine *engine) probeChild(ctx context.Context, live *child, record state.
 	} else {
 		engine.stats.Probes++
 		result = engine.probe.Measure(ctx, health.Target{
-			Address: live.binding.Address, Generation: record.Generation, Identity: *record.Identity, Spec: live.spec.Probe,
+			Address: live.primary().Address, Generation: record.Generation, Identity: *record.Identity, Spec: live.spec.Probe,
 		})
 		if problem := health.VerifyProcess(engine.inspector, *record.Identity, engine.now().UTC()); problem != nil {
 			result = *problem
@@ -436,7 +504,7 @@ func (engine *engine) abortAll() error {
 	}
 	for _, name := range engine.reverseLive() {
 		live := engine.active[name]
-		joined = errors.Join(joined, live.process.Abort(), engine.listeners.Release(live.binding.Owner))
+		joined = errors.Join(joined, live.process.Abort(), engine.releaseAll(live.bindings))
 	}
 	clear(engine.intents)
 	clear(engine.active)

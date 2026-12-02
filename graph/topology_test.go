@@ -59,6 +59,87 @@ func TestInvalidTopologyIdentifiesBrokenContract(t *testing.T) {
 	}
 }
 
+func TestListenGroupContractAndDigestStability(t *testing.T) {
+	legacy := Manifest{Version: 1, Revision: 3, Services: map[string]Service{
+		"a": {Command: []string{"/bin/true"}},
+	}}
+	normalized, err := Normalize(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDigest := Digest(normalized)
+	endpoints := normalized.Services["a"].ListenerEndpoints()
+	if len(endpoints) != 1 || endpoints[0].Name != "primary" || normalized.Services["a"].Group() != "" {
+		t.Fatalf("legacy endpoints = %+v", endpoints)
+	}
+	// Re-normalizing must not invent a group or change the digest, so an
+	// upgraded binary reads an old v1 document unchanged.
+	again, err := Normalize(normalized)
+	if err != nil || Digest(again) != legacyDigest {
+		t.Fatalf("legacy manifest is not stable: %v", err)
+	}
+
+	grouped := Manifest{Version: 1, Revision: 4, Services: map[string]Service{
+		"a": {
+			Command: []string{"/bin/true"},
+			Listen:  "127.0.0.1:0",
+			ListenGroup: &ListenGroup{Name: "web", Endpoints: []Endpoint{
+				{Name: "primary", Listen: "127.0.0.1:0"},
+				{Name: "admin", Listen: "127.0.0.1:0"},
+			}},
+		},
+	}}
+	normalized, err = Normalize(grouped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalized.Services["a"].Group() != "web" {
+		t.Fatalf("group = %q", normalized.Services["a"].Group())
+	}
+	if got := normalized.Services["a"].ListenerEndpoints(); len(got) != 2 || got[1].Name != "admin" {
+		t.Fatalf("grouped endpoints = %+v", got)
+	}
+
+	for description, mutate := range map[string]func(*Manifest){
+		"first endpoint differs from listen": func(m *Manifest) {
+			service := m.Services["a"]
+			service.Listen = "127.0.0.1:9000"
+			m.Services["a"] = service
+		},
+		"repeated endpoint": func(m *Manifest) {
+			service := m.Services["a"]
+			service.ListenGroup.Endpoints[1].Name = "primary"
+			m.Services["a"] = service
+		},
+		"fixed duplicate across endpoints": func(m *Manifest) {
+			service := m.Services["a"]
+			service.ListenGroup.Endpoints[1].Listen = "127.0.0.1:9001"
+			m.Services["a"] = service
+			m.Services["b"] = Service{Command: []string{"/bin/true"}, Listen: "127.0.0.1:9001"}
+		},
+	} {
+		candidate := *cloneManifest(grouped)
+		mutate(&candidate)
+		if _, err := Normalize(candidate); err == nil {
+			t.Errorf("accepted invalid group: %s", description)
+		}
+	}
+}
+
+func cloneManifest(input Manifest) *Manifest {
+	out := Manifest{Version: input.Version, Revision: input.Revision, Services: make(map[string]Service, len(input.Services))}
+	for name, service := range input.Services {
+		service.Command = append([]string(nil), service.Command...)
+		if service.ListenGroup != nil {
+			group := *service.ListenGroup
+			group.Endpoints = append([]Endpoint(nil), group.Endpoints...)
+			service.ListenGroup = &group
+		}
+		out.Services[name] = service
+	}
+	return &out
+}
+
 func TestManifestNormalizesAndRejectsInvalidInput(t *testing.T) {
 	input := `{"version":1,"revision":1,"services":{"a":{"command":["/bin/true"]}}}`
 	got, err := Decode(strings.NewReader(input))

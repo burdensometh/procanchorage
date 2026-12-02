@@ -19,17 +19,19 @@ func (engine *engine) fencePrevious(next *state.Snapshot) error {
 			}
 			continue
 		}
-		lease, known := next.Lease(instance.Lease)
-		if !known || lease.RetiredAt != nil || lease.Service != name || lease.Generation != instance.Generation {
-			return fmt.Errorf("cannot recover ownership for service %s generation %d", name, instance.Generation)
+		leases, err := engine.recoverLeases(next, name, instance)
+		if err != nil {
+			return err
 		}
-		selected, found := next.CurrentOwner(lease.Address)
-		if !found || selected.ID != lease.ID {
-			return fmt.Errorf("cannot recover owner for prior listener %s", lease.Address)
+		owners := make([]socketset.Owner, len(leases))
+		for i, lease := range leases {
+			owner := socketset.Owner{Service: name, Generation: instance.Generation, Lease: lease.ID}
+			bindings = append(bindings, socketset.Binding{
+				Owner: owner, Address: lease.Address, Endpoint: lease.Endpoint, Primary: lease.Primary,
+			})
+			owners[i] = owner
 		}
-		owner := socketset.Owner{Service: name, Generation: instance.Generation, Lease: lease.ID}
-		bindings = append(bindings, socketset.Binding{Owner: owner, Address: lease.Address})
-		engine.recovering[name] = owner
+		engine.recovering[name] = owners
 	}
 	if err := engine.listeners.FencePrevious(bindings); err != nil {
 		return fmt.Errorf("restore listener ownership fences: %w", err)
@@ -37,10 +39,32 @@ func (engine *engine) fencePrevious(next *state.Snapshot) error {
 	return nil
 }
 
+// recoverLeases returns the ordered live leases of a recovered instance and
+// verifies each recorded address is still owned by that lease alone.
+func (engine *engine) recoverLeases(next *state.Snapshot, name string, instance state.Instance) ([]state.Lease, error) {
+	ids := instance.LeaseIDs()
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("cannot recover ownership for service %s generation %d", name, instance.Generation)
+	}
+	leases := make([]state.Lease, 0, len(ids))
+	for _, id := range ids {
+		lease, known := next.Lease(id)
+		if !known || lease.RetiredAt != nil || lease.Service != name || lease.Generation != instance.Generation {
+			return nil, fmt.Errorf("cannot recover ownership for service %s generation %d", name, instance.Generation)
+		}
+		selected, found := next.CurrentOwner(lease.Address)
+		if !found || selected.ID != lease.ID {
+			return nil, fmt.Errorf("cannot recover owner for prior listener %s", lease.Address)
+		}
+		leases = append(leases, lease)
+	}
+	return leases, nil
+}
+
 func (engine *engine) reconcilePrevious(next *state.Snapshot) (bool, error) {
 	changed := false
 	for _, name := range graph.Names(engine.recovering) {
-		owner := engine.recovering[name]
+		owners := engine.recovering[name]
 		record := next.Instances[name]
 		if record.Identity == nil {
 			return false, errors.New("prior ownership fence lost its recorded process identity")
@@ -55,11 +79,17 @@ func (engine *engine) reconcilePrevious(next *state.Snapshot) (bool, error) {
 			continue
 		}
 		at := engine.now()
-		if err := next.RetireLease(record.Lease, record.Generation, at); err != nil {
+		ids := make([]uint64, len(owners))
+		for i, owner := range owners {
+			ids[i] = owner.Lease
+		}
+		if err := next.RetireLeases(ids, record.Generation, at); err != nil {
 			return false, err
 		}
-		if err := engine.listeners.Release(owner); err != nil {
-			return false, fmt.Errorf("release prior owner: %w", err)
+		for _, owner := range owners {
+			if err := engine.listeners.Release(owner); err != nil {
+				return false, fmt.Errorf("release prior owner: %w", err)
+			}
 		}
 		record.Phase, record.Cause = state.Exited, "previous-child-no-longer-active"
 		record.FinishedAt, record.RetryAt = state.Time(at), nil

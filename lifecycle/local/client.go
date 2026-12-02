@@ -127,6 +127,12 @@ func (client *Client) Listeners(ctx context.Context, query state.ListenerQuery) 
 	if query.Address != "" {
 		args.Set("address", query.Address)
 	}
+	if query.Endpoint != "" {
+		args.Set("endpoint", query.Endpoint)
+	}
+	if query.Group != "" {
+		args.Set("group", query.Group)
+	}
 	if query.Retired {
 		args.Set("retired", "true")
 	}

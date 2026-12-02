@@ -32,12 +32,13 @@ type ServiceView struct {
 }
 
 type Stats struct {
-	Ticks        uint64 `json:"ticks"`
-	ProbeVisits  uint64 `json:"probe_visits"`
-	Probes       uint64 `json:"probes"`
-	StateCommits uint64 `json:"state_commits"`
-	Spawned      uint64 `json:"spawned"`
-	Reaped       uint64 `json:"reaped"`
+	Ticks            uint64 `json:"ticks"`
+	ProbeVisits      uint64 `json:"probe_visits"`
+	Probes           uint64 `json:"probes"`
+	StateCommits     uint64 `json:"state_commits"`
+	Spawned          uint64 `json:"spawned"`
+	Reaped           uint64 `json:"reaped"`
+	ListenerFailures uint64 `json:"listener_failures"`
 }
 
 func (engine *engine) view() View {
@@ -74,7 +75,7 @@ func (engine *engine) serviceView(name string) ServiceView {
 			view.Phase, view.Cause = string(state.Stopping), intent.cause
 		}
 		if instance.Phase == state.Ready && engine.isReady(name) {
-			view.Endpoint = engine.active[name].binding.Address
+			view.Endpoint = engine.active[name].primary().Address
 		}
 	case engine.isRecovering(name):
 		view.Phase, view.Cause = "recovering", "awaiting termination of previous owned identity"

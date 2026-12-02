@@ -39,9 +39,13 @@ func (app application) pages(ctx context.Context, name string, args []string) er
 	after := flags.Uint64("after", 0, "start after this receipt or listener ID")
 	limit := flags.Int("limit", state.MaxHistoryQuery, "maximum page length")
 	var address *string
+	var endpoint *string
+	var group *string
 	var retired *bool
 	if name == "listeners" {
 		address = flags.String("address", "", "filter by loopback endpoint")
+		endpoint = flags.String("endpoint", "", "filter by listener group endpoint name")
+		group = flags.String("group", "", "filter by named listener group")
 		retired = flags.Bool("retired", false, "include retired listener leases")
 	}
 	if err := parseFlags(flags, args); err != nil {
@@ -58,7 +62,8 @@ func (app application) pages(ctx context.Context, name string, args []string) er
 			return client.Events(ctx, state.HistoryQuery{Service: *service, After: *after, Limit: *limit})
 		}
 		return client.Listeners(ctx, state.ListenerQuery{
-			Service: *service, Address: *address, Retired: *retired, After: *after, Limit: *limit,
+			Service: *service, Address: *address, Endpoint: *endpoint, Group: *group,
+			Retired: *retired, After: *after, Limit: *limit,
 		})
 	})
 	return output(app, data, err)

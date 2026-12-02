@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	goruntime "runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +26,15 @@ const (
 	GenerationEnv = "PROCANCHORAGE_GENERATION"
 	ServiceEnv    = "PROCANCHORAGE_SERVICE"
 	AddressEnv    = "PROCANCHORAGE_ADDRESS"
+	// ListenerFDBase is the descriptor number of the primary listener. It is
+	// unchanged from the single-port contract so an older program still takes
+	// its one and only listener from FD 3.
+	ListenerFDBase = 3
+	// ListenersEnv names every inherited endpoint as "name=fd" pairs separated
+	// by commas, in manifest order. A single-port child ignores it.
+	ListenersEnv = "PROCANCHORAGE_LISTENERS"
+	// ListenGroupEnv names the service's listener group, empty when ungrouped.
+	ListenGroupEnv = "PROCANCHORAGE_LISTEN_GROUP"
 )
 
 type Launch struct {
@@ -32,8 +42,24 @@ type Launch struct {
 	Generation uint64
 	Address    string
 	Spec       graph.Service
-	Listener   *os.File
-	Log        io.Writer
+	// Listener is the primary descriptor delivered on FD 3.
+	Listener *os.File
+	// Listeners optionally carries additional descriptors for a named group,
+	// in manifest order. Listeners[0], when present, is the primary and is the
+	// same file as Listener. Each descriptor follows the previous one.
+	Listeners []*os.File
+	// Endpoints names the inherited endpoints in the same order as the
+	// descriptors. A legacy launch may leave it empty.
+	Endpoints []Endpoint
+	Log       io.Writer
+}
+
+// Endpoint identifies one inherited listener and the descriptor that serves it.
+type Endpoint struct {
+	Name    string
+	Address string
+	FD      int
+	Primary bool
 }
 
 type Exit struct {
@@ -62,8 +88,19 @@ type launchResult struct {
 }
 
 func (inspector Inspector) Start(spec Launch) (*Child, error) {
-	if spec.Listener == nil || len(spec.Spec.Command) == 0 || spec.Generation == 0 {
+	if len(spec.Listeners) == 0 && spec.Listener != nil {
+		spec.Listeners = []*os.File{spec.Listener}
+	}
+	if spec.Listener == nil && len(spec.Listeners) != 0 {
+		spec.Listener = spec.Listeners[0]
+	}
+	if len(spec.Listeners) == 0 || len(spec.Spec.Command) == 0 || spec.Generation == 0 {
 		return nil, errors.New("launch requires a command, generation and reserved listener")
+	}
+	for _, listener := range spec.Listeners {
+		if listener == nil {
+			return nil, errors.New("launch listener descriptors must be non-nil")
+		}
 	}
 	gateRead, gateWrite, err := os.Pipe()
 	if err != nil {
@@ -85,7 +122,7 @@ func (inspector Inspector) run(launch Launch, gateRead, gateWrite *os.File, resu
 	command.Dir = launch.Spec.Directory
 	command.Env = childEnvironment(launch)
 	command.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	command.ExtraFiles = []*os.File{launch.Listener, gateRead}
+	command.ExtraFiles = append(append([]*os.File{}, launch.Listeners...), gateRead)
 	command.Stdout = launch.Log
 	command.Stderr = launch.Log
 	command.WaitDelay = 250 * time.Millisecond
@@ -119,14 +156,45 @@ func (inspector Inspector) run(launch Launch, gateRead, gateWrite *os.File, resu
 }
 
 func childEnvironment(launch Launch) []string {
+	gateFD := ListenerFDBase + len(launch.Listeners)
+	endpoints := launch.Endpoints
+	if len(endpoints) == 0 {
+		endpoints = make([]Endpoint, len(launch.Listeners))
+		for i := range endpoints {
+			endpoints[i] = Endpoint{FD: ListenerFDBase + i, Primary: i == 0}
+		}
+	}
+	listeners := make([]string, 0, len(endpoints))
+	addresses := make([]string, 0, len(endpoints))
+	seen := make(map[string]bool, len(endpoints))
+	for _, endpoint := range endpoints {
+		name := endpoint.Name
+		if name == "" {
+			name = "primary"
+		}
+		if !seen[name] {
+			seen[name] = true
+			listeners = append(listeners, name+"="+strconv.Itoa(endpoint.FD))
+			addresses = append(addresses, name+"="+endpoint.Address)
+		}
+	}
+	// A multi-endpoint group advertises every address so the child can verify
+	// each inherited descriptor. A single-endpoint service keeps the original
+	// bare address, so a legacy program reads exactly the value it always did.
+	address := launch.Address
+	if len(endpoints) > 1 {
+		address = strings.Join(addresses, ",")
+	}
 	env := []string{
 		"PATH=/usr/bin:/bin",
 		"LANG=C",
-		ListenerEnv + "=3",
-		StartGateEnv + "=4",
+		ListenerEnv + "=" + strconv.Itoa(ListenerFDBase),
+		StartGateEnv + "=" + strconv.Itoa(gateFD),
 		GenerationEnv + "=" + strconv.FormatUint(launch.Generation, 10),
 		ServiceEnv + "=" + launch.Service,
-		AddressEnv + "=" + launch.Address,
+		AddressEnv + "=" + address,
+		ListenersEnv + "=" + strings.Join(listeners, ","),
+		ListenGroupEnv + "=" + launch.Spec.Group(),
 	}
 	for _, key := range graph.Names(launch.Spec.Env) {
 		env = append(env, key+"="+launch.Spec.Env[key])

@@ -55,12 +55,36 @@ type response struct {
 }
 
 type child struct {
-	process  *runtime.Child
-	binding  socketset.Binding
+	process *runtime.Child
+	// bindings holds every endpoint of this generation in manifest order.
+	// bindings[0] is the primary endpoint delivered on FD 3.
+	bindings []socketset.Binding
 	spec     graph.Service
 	schedule health.Schedule
 	deadline time.Time
 	killed   bool
+}
+
+// primary returns the original single-port binding, preserving FD 3 meaning.
+func (live *child) primary() socketset.Binding { return live.bindings[0] }
+
+// owners returns the ownership handles for every endpoint of the child.
+func (live *child) owners() []socketset.Owner {
+	owners := make([]socketset.Owner, len(live.bindings))
+	for i, binding := range live.bindings {
+		owners[i] = binding.Owner
+	}
+	return owners
+}
+
+// releaseAll returns every endpoint's socket to the registry, tolerating a
+// partial release so one failure does not strand the others.
+func (engine *engine) releaseAll(bindings []socketset.Binding) error {
+	var joined error
+	for _, binding := range bindings {
+		joined = errors.Join(joined, engine.listeners.Release(binding.Owner))
+	}
+	return joined
 }
 
 type stopIntent struct {
@@ -80,7 +104,7 @@ type engine struct {
 	logs       *runtime.Logs
 	active     map[string]*child
 	intents    map[string]stopIntent
-	recovering map[string]socketset.Owner
+	recovering map[string][]socketset.Owner
 	stats      Stats
 	stopping   bool
 }
@@ -100,7 +124,7 @@ func Start(ctx context.Context, journal Journal, initial *graph.Manifest, option
 	engine := &engine{
 		journal: journal, clock: options.Clock, limits: options.Limits,
 		inspector: inspector, probe: health.New(), listeners: socketset.New(), logs: runtime.NewLogs(),
-		active: make(map[string]*child), intents: make(map[string]stopIntent), recovering: make(map[string]socketset.Owner),
+		active: make(map[string]*child), intents: make(map[string]stopIntent), recovering: make(map[string][]socketset.Owner),
 		current: journal.Snapshot(),
 	}
 	if err := engine.bootstrap(initial); err != nil {

@@ -39,10 +39,50 @@ type Service struct {
 	Env       map[string]string `json:"env,omitempty"`
 	After     []string          `json:"after,omitempty"`
 	Listen    string            `json:"listen"`
-	Disabled  bool              `json:"disabled,omitempty"`
-	Probe     Probe             `json:"probe"`
-	Restart   Restart           `json:"restart"`
-	StopMS    int               `json:"stop_ms"`
+	// ListenGroup optionally declares a named set of endpoints for this
+	// service. The legacy Listen field always denotes the first endpoint, which
+	// keeps its original descriptor and address meaning. When ListenGroup is
+	// absent the service has exactly one endpoint and v1 documents are
+	// byte-identical to earlier releases.
+	ListenGroup *ListenGroup `json:"listen_group,omitempty"`
+	Disabled    bool         `json:"disabled,omitempty"`
+	Probe       Probe        `json:"probe"`
+	Restart     Restart      `json:"restart"`
+	StopMS      int          `json:"stop_ms"`
+}
+
+// ListenGroup is a named, ordered set of service endpoints. Endpoints[0] is the
+// primary endpoint and is the one delivered on the original FD 3 descriptor.
+type ListenGroup struct {
+	Name      string     `json:"name"`
+	Endpoints []Endpoint `json:"endpoints"`
+}
+
+type Endpoint struct {
+	Name   string `json:"name"`
+	Listen string `json:"listen"`
+}
+
+const MaxGroupEndpoints = 16
+
+var endpointName = regexp.MustCompile("^[a-z][a-z0-9-]{0,63}$")
+
+// ListenerEndpoints returns the service's endpoints in delivery order. A
+// service without a group has the single legacy endpoint named "primary".
+func (service Service) ListenerEndpoints() []Endpoint {
+	if service.ListenGroup != nil {
+		return slices.Clone(service.ListenGroup.Endpoints)
+	}
+	return []Endpoint{{Name: "primary", Listen: service.Listen}}
+}
+
+// Group returns the service's named listener group, or an empty name when the
+// service keeps the legacy single-port contract.
+func (service Service) Group() string {
+	if service.ListenGroup == nil {
+		return ""
+	}
+	return service.ListenGroup.Name
 }
 
 type Probe struct {
@@ -78,7 +118,7 @@ func Normalize(input Manifest) (Manifest, error) {
 		Version: input.Version, Revision: input.Revision,
 		Services: make(map[string]Service, len(input.Services)),
 	}
-	addresses := make(map[string]string)
+	fixed := make(map[string]string)
 	for _, name := range Names(input.Services) {
 		if !ValidName(name) {
 			return Manifest{}, fmt.Errorf("invalid service name %q", name)
@@ -87,12 +127,15 @@ func Normalize(input Manifest) (Manifest, error) {
 		if err != nil {
 			return Manifest{}, fmt.Errorf("service %s: %w", name, err)
 		}
-		address, _ := netip.ParseAddrPort(service.Listen)
-		if address.Port() != 0 {
-			if other := addresses[service.Listen]; other != "" {
-				return Manifest{}, fmt.Errorf("services %s and %s request the same fixed listener %s", other, name, service.Listen)
+		for _, endpoint := range service.ListenerEndpoints() {
+			address, _ := netip.ParseAddrPort(endpoint.Listen)
+			if address.Port() == 0 {
+				continue
 			}
-			addresses[service.Listen] = name
+			if other := fixed[endpoint.Listen]; other != "" {
+				return Manifest{}, fmt.Errorf("services %s and %s request the same fixed listener %s", other, name, endpoint.Listen)
+			}
+			fixed[endpoint.Listen] = name
 		}
 		out.Services[name] = service
 	}
@@ -130,14 +173,33 @@ func normalizeService(service Service) (Service, error) {
 			return Service{}, fmt.Errorf("invalid or repeated dependency %q", name)
 		}
 	}
+	// A grouped service takes its legacy Listen field from the group's first
+	// endpoint so the FD 3 contract and the group agree. A service without a
+	// group keeps the standalone Listen field.
+	if service.ListenGroup != nil {
+		if len(service.ListenGroup.Endpoints) == 0 {
+			return Service{}, errors.New("listen_group.endpoints must not be empty")
+		}
+		first := service.ListenGroup.Endpoints[0].Listen
+		if first == "" {
+			first = "127.0.0.1:0"
+		}
+		if service.Listen != "" && service.Listen != first {
+			return Service{}, errors.New("listen must equal the first listen_group endpoint")
+		}
+		service.Listen = first
+	}
 	if service.Listen == "" {
 		service.Listen = "127.0.0.1:0"
 	}
-	address, err := netip.ParseAddrPort(service.Listen)
-	if err != nil || address.Addr().Zone() != "" || !address.Addr().IsLoopback() {
-		return Service{}, errors.New("listen must be a numeric loopback IP and port")
+	address, err := normalizeListen(service.Listen)
+	if err != nil {
+		return Service{}, err
 	}
-	service.Listen = netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+	service.Listen = address
+	if err := normalizeListenGroup(&service); err != nil {
+		return Service{}, err
+	}
 	if err := normalizeProbe(&service.Probe); err != nil {
 		return Service{}, err
 	}
@@ -148,6 +210,50 @@ func normalizeService(service Service) (Service, error) {
 		return Service{}, err
 	}
 	return service, nil
+}
+
+func normalizeListen(raw string) (string, error) {
+	address, err := netip.ParseAddrPort(raw)
+	if err != nil || address.Addr().Zone() != "" || !address.Addr().IsLoopback() {
+		return "", errors.New("listen must be a numeric loopback IP and port")
+	}
+	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String(), nil
+}
+
+func normalizeListenGroup(service *Service) error {
+	group := service.ListenGroup
+	if group == nil {
+		return nil
+	}
+	if !endpointName.MatchString(group.Name) {
+		return errors.New("listen_group.name must match [a-z][a-z0-9-]{0,63}")
+	}
+	if len(group.Endpoints) == 0 || len(group.Endpoints) > MaxGroupEndpoints {
+		return fmt.Errorf("listen_group.endpoints must contain 1–%d entries", MaxGroupEndpoints)
+	}
+	seen := make(map[string]bool, len(group.Endpoints))
+	endpoints := make([]Endpoint, len(group.Endpoints))
+	for i, endpoint := range group.Endpoints {
+		if !endpointName.MatchString(endpoint.Name) {
+			return fmt.Errorf("listen_group endpoint %d has an invalid name", i)
+		}
+		if seen[endpoint.Name] {
+			return fmt.Errorf("listen_group repeats endpoint %q", endpoint.Name)
+		}
+		seen[endpoint.Name] = true
+		address, err := normalizeListen(endpoint.Listen)
+		if err != nil {
+			return fmt.Errorf("listen_group endpoint %q: %w", endpoint.Name, err)
+		}
+		endpoints[i] = Endpoint{Name: endpoint.Name, Listen: address}
+	}
+	// The legacy Listen field is the primary endpoint and must agree with the
+	// first group member so both descriptors describe the same contract.
+	if endpoints[0].Listen != service.Listen {
+		return errors.New("listen_group first endpoint must match listen")
+	}
+	service.ListenGroup = &ListenGroup{Name: group.Name, Endpoints: endpoints}
+	return nil
 }
 
 func normalizeEnv(input map[string]string) (map[string]string, error) {

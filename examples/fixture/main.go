@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -46,7 +47,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	fmt.Printf("service=%s generation=%d pid=%d ready-to-serve\n", inherited.Service, inherited.Generation, os.Getpid())
+	fmt.Printf("service=%s generation=%d pid=%d group=%q endpoints=%d ready-to-serve\n",
+		inherited.Service, inherited.Generation, os.Getpid(), inherited.Group, len(inherited.Endpoints))
 	mux := http.NewServeMux()
 	setIdentity := func(writer http.ResponseWriter) {
 		writer.Header().Set(runtime.GenerationHeader, strconv.FormatUint(inherited.Generation, 10))
@@ -77,16 +79,49 @@ func main() {
 		writer.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(writer).Encode(map[string]any{
 			"service": inherited.Service, "generation": inherited.Generation, "pid": os.Getpid(),
+			"group": inherited.Group,
+		})
+	})
+	// /endpoint reports which endpoint received the request, proving a grouped
+	// child serves every inherited listener while the primary keeps FD 3.
+	mux.HandleFunc("GET /endpoint", func(writer http.ResponseWriter, request *http.Request) {
+		setIdentity(writer)
+		local, _ := request.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		name := ""
+		for _, endpoint := range inherited.Endpoints {
+			if local != nil && local.String() == endpoint.Address {
+				name = endpoint.Name
+			}
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"service": inherited.Service, "generation": inherited.Generation, "endpoint": name,
 		})
 	})
 	mux.HandleFunc("GET /work", options.work)
-	server := &http.Server{
-		Handler: mux, ReadHeaderTimeout: time.Second, WriteTimeout: 10 * time.Second,
+	servers := make([]*http.Server, 0, len(inherited.Endpoints))
+	finished := make(chan error, len(inherited.Endpoints))
+	for _, endpoint := range inherited.Endpoints {
+		server := &http.Server{
+			Handler: mux, ReadHeaderTimeout: time.Second, WriteTimeout: 10 * time.Second,
+		}
+		servers = append(servers, server)
+		listener := endpoint.Listener
+		go func() { finished <- server.Serve(listener) }()
 	}
-	finished := make(chan error, 1)
-	go func() { finished <- server.Serve(inherited.Listener) }()
 	if options.exitFile != "" {
 		go waitForExit(options.exitFile)
+	}
+	shutdown := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		defer cancel()
+		var joined error
+		for _, server := range servers {
+			if err := server.Shutdown(ctx); err != nil {
+				joined = errors.Join(joined, err)
+			}
+		}
+		return joined
 	}
 	for {
 		select {
@@ -102,9 +137,7 @@ func main() {
 				continue
 			}
 			fmt.Println("fixture draining")
-			ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-			err := server.Shutdown(ctx)
-			cancel()
+			err := shutdown()
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(4)

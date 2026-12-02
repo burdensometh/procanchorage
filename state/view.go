@@ -8,11 +8,13 @@ import (
 )
 
 type ListenerQuery struct {
-	Service string
-	Address string
-	Retired bool
-	After   uint64
-	Limit   int
+	Service  string
+	Address  string
+	Endpoint string
+	Group    string
+	Retired  bool
+	After    uint64
+	Limit    int
 }
 
 type ListenerPage struct {
@@ -32,7 +34,9 @@ func (snap Snapshot) Listeners(query ListenerQuery) ListenerPage {
 			continue
 		}
 		if (query.Service != "" && lease.Service != query.Service) ||
-			(query.Address != "" && lease.Address != query.Address) {
+			(query.Address != "" && lease.Address != query.Address) ||
+			(query.Endpoint != "" && lease.Endpoint != query.Endpoint) ||
+			(query.Group != "" && lease.Group != query.Group) {
 			continue
 		}
 		if len(page.Leases) == query.Limit {

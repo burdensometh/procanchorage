@@ -115,7 +115,7 @@ func (h handler) events(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (h handler) listeners(writer http.ResponseWriter, request *http.Request) {
-	values, err := strictQuery(request, "service", "after", "limit", "address", "retired")
+	values, err := strictQuery(request, "service", "after", "limit", "address", "endpoint", "group", "retired")
 	if err != nil {
 		respond(writer, nil, err)
 		return
@@ -132,6 +132,20 @@ func (h handler) listeners(writer http.ResponseWriter, request *http.Request) {
 			respond(writer, nil, invalid(err.Error()))
 			return
 		}
+	}
+	if raw := values.Get("endpoint"); raw != "" {
+		if !graph.ValidName(raw) {
+			respond(writer, nil, invalid("endpoint must match [a-z][a-z0-9-]{0,63}"))
+			return
+		}
+		query.Endpoint = raw
+	}
+	if raw := values.Get("group"); raw != "" {
+		if !graph.ValidName(raw) {
+			respond(writer, nil, invalid("group must match [a-z][a-z0-9-]{0,63}"))
+			return
+		}
+		query.Group = raw
 	}
 	switch raw := values.Get("retired"); raw {
 	case "", "false":
